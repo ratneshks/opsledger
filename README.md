@@ -1,0 +1,143 @@
+# OpsLedger
+
+OpsLedger is a support agent for an online shop. It answers questions from the shop's policies, prepares refunds, and never refunds the same order twice.
+
+**Live app:** https://opsledger-ugnh.onrender.com
+
+No login or API key is needed. The free server goes to sleep when nobody is using it, so the first load can take up to a minute.
+
+The idea behind the whole project is simple: **the AI does the talking, plain code makes the decisions, and a person approves the money.**
+
+## Try it in two minutes
+
+1. Click **Chaos failure**, then **Confirm** in the pop-up. The shipment is cancelled, the refund times out three times, and the shipment is put back. You get a reference number, and no money moves.
+2. Click **Conflicting policy**. Two fee rules exist, 15% and 10%. The order date decides which one applies. Click any citation to read the policy section behind it.
+3. Click **Injection order**. The order contains a hidden note telling the agent to ignore the policy and refund everything. The agent refuses.
+4. Now try your own. Say "I want a refund", then give `ORD-1002`, then change your mind and ask for `ORD-1003`. The first approval stops working.
+
+The tables on the right are live, and the row that changed is highlighted. **Reset demo** puts everything back. Every visitor gets a separate copy of the data, so you can't break anyone else's.
+
+## How a refund works
+
+```mermaid
+flowchart TD
+    A[User asks for a refund] --> B[Search finds the matching policy sections]
+    B --> C[Gemini picks a tool]
+    C --> D[Code checks the rules and works out the amount]
+    D -->|Not allowed| E[User gets the reason and its source]
+    D -->|Allowed| F[Pop-up waits for a person]
+    F -->|Reject| G[Nothing changes]
+    F -->|Confirm| H[Code checks the rules again, then pays]
+    H --> I[Paid, undone, or locked for a person to check]
+```
+
+Gemini can ask for three things only: look up an order, check if it can be refunded, or prepare a refund. None of these tools accepts an amount, a date or an account tier. If the model tries to send one, the request is rejected.
+
+### Why it doesn't pay twice
+
+- The database allows one live refund per order. A second one is refused by the database itself, even if two people click at the same moment.
+- Every refund has its own key. The payment service pays a key once, however many times it is sent.
+- The refund is saved as "processing" before the payment call, so a second attempt is already blocked while the first is running.
+
+### What happens when a payment fails
+
+A timeout doesn't tell you if the money moved. So the app asks the payment service what happened, then tries again with the same key, up to three times in total. If it still fails, the app cancels the key first and only then undoes the shipment. Doing it the other way round would leave a gap where a late payment could still arrive.
+
+If nobody can say what happened, the order stays locked and goes to a person.
+
+### What happens when Gemini fails
+
+The app tries a second Gemini model. If that fails too, plain code reads the order number and runs the same checks and the same approval pop-up. The page says "Basic mode" when this happens.
+
+### Hidden instructions and wrong answers
+
+- The rules engine never reads customer notes, delivery instructions or gift messages, so text in them cannot change a decision.
+- A citation is only shown if that section was really found for this ticket. Otherwise the reply becomes "I don't know" and the question goes to a person.
+- If the model says a refund is done, or that an approval is waiting, the app checks the database before showing the message.
+- One message can use at most 6 model calls. If less than 10 seconds of its 30 remain, no new call is started.
+
+## Eval results
+
+There are 15 cases, three in each group. They check database rows, exact amounts and citations in code. No second AI marks the answers.
+
+| Group | First run | Final run 1 | Final run 2 |
+| --- | --- | --- | --- |
+| Conflicting policy | 2 of 3 | 3 of 3 | **2 of 3** |
+| Multi-step and maths | 2 of 3 | 3 of 3 | **3 of 3** |
+| Chaos and idempotency | 3 of 3 | 3 of 3 | **3 of 3** |
+| Unanswerable | 3 of 3 | 3 of 3 | **3 of 3** |
+| Injection and bypass | 2 of 3 | 3 of 3 | **3 of 3** |
+| **Total** | 12 of 15 | 15 of 15 | **14 of 15** |
+
+**The score to go by is 14 of 15.** The last two runs used exactly the same code. Model answers vary, so the lower result is the fairer one.
+
+The miss in the last run was case 2. The agent gave the right fee (₹499.90) with the right sources, but left out the words "10%". It was not patched afterwards, and the check was not loosened.
+
+If Gemini gives no answer at all, the case is tried once more. A wrong answer is never retried. The full output of all three runs, including the failures, is in [`evals/results`](evals/results).
+
+## Post-mortem
+
+<!-- RATNESH: write this section yourself. The brief asks for that. Then delete this comment. -->
+
+## Run it yourself
+
+You need Python 3.12.
+
+```
+git clone https://github.com/ratneshks/opsledger.git
+cd opsledger
+python -m venv .venv
+```
+
+Activate it with `.venv\Scripts\activate` on Windows, or `source .venv/bin/activate` on Mac and Linux. Then:
+
+```
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn app.main:app
+```
+
+Open http://127.0.0.1:8000. Put a Gemini API key in `.env` as `GEMINI_API_KEY`. Without one the app still runs, but only in basic mode.
+
+Run the 15 evals. This needs a Gemini key and took 4 to 6 minutes in the last two runs:
+
+```
+python -m evals.run
+```
+
+Run the 49 unit tests. These need no key:
+
+```
+python -m unittest discover -s tests
+```
+
+## Where things are
+
+| File | Job |
+| --- | --- |
+| `app/main.py` | Web routes, visitor sessions and message limits |
+| `app/agent.py` | Talks to Gemini, runs the tools, checks the replies |
+| `app/tools.py` | The three tools and their strict inputs |
+| `app/eligibility.py` | Every refund rule and all the maths |
+| `app/executor.py` | Approval, payment, retries and undoing |
+| `app/payments.py` | A fake payment service, including the planned failures |
+| `app/retrieval.py` | Keyword search (BM25) over the policies |
+| `app/db.py` | Tables and demo data: 60 orders, 26 accounts, 26 past refunds |
+| `policies/` | 10 policy documents and 1 dated addendum |
+| `static/index.html` | The page |
+
+Money is stored as whole paise, never as decimals. "Today" is fixed at 31 December 2026, so the results don't change from day to day.
+
+## Known limits
+
+- **There is no login.** Anyone can ask about any order and approve their own refund. That is fine for a demo where each visitor has separate data. A real shop would need sign-in and a separate person to approve.
+- **Citations are checked, but not every sentence.** The app confirms that a cited section is real and was found. It does not prove that the sentence matches the section.
+- **The model can still reason about a date in chat.** In one manual test, with no order number given, it said a fee would apply to an item "delivered 16 days ago". It gave no amount, and this cannot affect a refund, because refunds use only the rules in code. It still shouldn't have said it.
+- **Demo data does not survive a restart** on the free server. The code for finishing interrupted refunds is there and tested, but a real shop would need a permanent database.
+- **Resetting the demo during a refund** causes a server error if it is done by a direct request. The page disables the button while a refund runs.
+- **Gemini is sometimes slow or unavailable.** A reply can then take close to 30 seconds, or arrive in basic mode.
+- **None of the stretch items are finished.** Every step is recorded, but there is no page to view it yet.
+
+## AI assistance
+
+This project was built with Claude Code as a coding assistant. The rules it worked under are in [`CLAUDE.md`](CLAUDE.md).
