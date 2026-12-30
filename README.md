@@ -110,7 +110,29 @@ What the runs do show is that it doesn't get in the way of correct answers. The 
 
 ## Post-mortem
 
-<!-- RATNESH: write this section yourself. The brief asks for that. Then delete this comment. -->
+### Failure 1 (case 6)
+
+- When I asked for refunds on two orders in a row, the first one worked, but for ORD-1006 the bot replied, "This is waiting for your approval." even though no confirm button appeared.
+
+- When the test checked the database, no approval record had actually been created for ORD-1006.
+
+- Why it happened : The first order's reply was still in the chat history, so the bot copied that wording with the new order number and skipped creating the approval.
+
+- The fix and result : I added 'invents_approval()' in app/agent.py, which checks the database whenever the bot says an order is waiting for approval and forces a retry if none exists. It passed 4 of 4 rechecks.
+
+- What this taught me: Never trust a bot's text reply over the actual database state, an LLM can sound completely convincing while failing to do the underlying work.
+
+-------------------------------------------------
+
+### Failure 2 (case 3)
+
+- What happened and how it was caught: When I asked if an Enterprise customer pays the fee, the bot got the answer right which was no, but it only cited the exception 'Enterprise pays nothing' and left out the normal rule 'customers normally pay from day 15'. The test caught it because it expected the refund policy as a source, and it wasn't there.
+
+- First fix (failed): I updated the search in app/retrieval.py to return both the normal rule and the exception, which failed because the bot still left the normal rule out of its reply.
+
+- What finally worked: I added a note right beside the exception in app/agent.py telling the bot to give the normal rule first, passing 6 of 6 runs.
+
+- What this taught me: Simply giving an AI the right information isn't enough, you also have to guide how it uses that information, and a first fix would not always solve the problem.
 
 ## Run it yourself
 
