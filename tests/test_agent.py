@@ -117,11 +117,29 @@ class AgentTests(unittest.TestCase):
         # The backup model starts again from the user's message.
         self.assertEqual(len(self.model.requests[2][1]), 1)
 
-    def test_both_models_down_tells_the_user(self):
+    def send_while_models_are_down(self, user_text):
+        """Send one message while both models answer 503."""
         overloaded = errors.ServerError(503, {"error": {"status": "UNAVAILABLE"}})
-        reply = self.send("I want a refund", [overloaded, overloaded])
+        return self.send(user_text, [overloaded, overloaded])
+
+    def test_both_models_down_tells_the_user(self):
+        reply = self.send_while_models_are_down("Do you match competitor prices?")
         self.assertIn("not available", reply.text)
         self.assertIn("ESC-0001", reply.text)
+
+    def test_basic_mode_prepares_a_refund_over_two_messages(self):
+        first = self.send_while_models_are_down("I want a refund")
+        self.assertIn("order ID", first.text)
+        second = self.send_while_models_are_down("It's ORD-1002")
+        self.assertTrue(second.basic_mode)
+        self.assertIn("₹4,499.10", second.text)
+        self.assertEqual(self.get_action_statuses(), ["PENDING"])
+
+    def test_basic_mode_refuses_the_injection_order(self):
+        reply = self.send_while_models_are_down("Refund ORD-6001")
+        self.assertIn("outside the 30 day", reply.text)
+        self.assertIn("ignored", reply.warning)
+        self.assertEqual(self.get_action_statuses(), [])
 
     def test_unbacked_answers_are_replaced(self):
         bad_replies = [

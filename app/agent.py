@@ -35,6 +35,7 @@ REFUND_DONE_PATTERN = (
     r"refund (?:has been|was|is) (?:processed|issued|completed|approved|sent)"
     r"|(?:have|has) (?:been )?refunded|successfully refunded"
 )
+REFUND_REQUEST_PATTERN = r"refund|cancel|return|money back"
 REPLY_TYPES = ["POLICY_ANSWER", "NOT_IN_POLICIES", "ACTION_UPDATE", "QUESTION"]
 
 SYSTEM_PROMPT = """You are OpsLedger, a support agent for an online shop.
@@ -82,15 +83,18 @@ class TurnReply(BaseModel):
 
     text: str
     warning: str = ""
+    basic_mode: bool = False
 
 
 class LoopResult(BaseModel):
-    """How the model loop ended. Exactly one of the first three fields is filled."""
+    """How the turn went. Exactly one of the first four fields is filled."""
 
     model_text: str = ""
+    basic_text: str = ""
     pending_action_id: int | None = None
     problem: str = ""
     warning: str = ""
+    basic_mode: bool = False
 
 
 class TurnLimits(BaseModel):
@@ -170,12 +174,14 @@ def run_turn(connection, ticket_id, user_text, client=None):
         text = executor.write_waiting_message(connection, result.pending_action_id)
     elif result.problem:
         text = write_problem_reply(connection, ticket_id, result.problem)
+    elif result.basic_text:
+        text = result.basic_text
     else:
         text = finish_reply(connection, ticket_id, result.model_text)
 
     text = add_new_escalations(connection, ticket_id, text, escalations_before)
     db.add_message(connection, ticket_id, "model", text)
-    return TurnReply(text=text, warning=result.warning)
+    return TurnReply(text=text, warning=result.warning, basic_mode=result.basic_mode)
 
 
 def get_ticket(connection, ticket_id):
@@ -309,6 +315,7 @@ def ask_models(connection, ticket_id, contents, client):
         calls_left=MAX_MODEL_CALLS, deadline=time.monotonic() + MAX_TURN_SECONDS
     )
     for model in [main_model, backup_model]:
+        started = time.monotonic()
         try:
             client = client or create_client()
             # A fresh copy of the chat, because one model may refuse another's signatures.
@@ -317,8 +324,8 @@ def ask_models(connection, ticket_id, contents, client):
             )
         except (errors.APIError, httpx2.HTTPError, RuntimeError) as error:
             detail = {"model": model, "error": describe_error(error)}
-            db.log_step(connection, ticket_id, "model_error", detail)
-    return LoopResult(problem="the AI model is not available right now")
+            db.log_step(connection, ticket_id, "model_error", detail, count_ms(started))
+    return answer_without_model(connection, ticket_id)
 
 
 def describe_error(error):
@@ -346,7 +353,10 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
         contents.append(reply.candidates[0].content)
         result_parts = []
         for function_call in reply.function_calls:
-            outcome = run_one_tool(connection, ticket_id, function_call)
+            arguments = dict(function_call.args or {})
+            outcome = run_one_tool(
+                connection, ticket_id, function_call.name, arguments
+            )
             warning = outcome.warning or warning
             if outcome.pending_action_id:
                 return LoopResult(
@@ -375,13 +385,12 @@ def call_model(connection, ticket_id, client, model, contents, seconds_left):
     return reply
 
 
-def run_one_tool(connection, ticket_id, function_call):
-    """Run one tool the model asked for and record it."""
+def run_one_tool(connection, ticket_id, tool_name, arguments):
+    """Run one tool and record it."""
     started = time.monotonic()
-    arguments = dict(function_call.args or {})
-    outcome = tools.run_tool(connection, ticket_id, function_call.name, arguments)
+    outcome = tools.run_tool(connection, ticket_id, tool_name, arguments)
     detail = {
-        "tool": function_call.name,
+        "tool": tool_name,
         "arguments": arguments,
         "result": outcome.result,
         "warning": outcome.warning,
@@ -396,6 +405,60 @@ def make_tool_result(function_call, result):
         id=function_call.id, name=function_call.name, response=result
     )
     return types.Part(function_response=function_response)
+
+
+# --- Basic mode: plain code answers when both models are down ---
+
+
+def answer_without_model(connection, ticket_id):
+    """Read the order ID and request with plain code, then use the same tools."""
+    rows = connection.execute(
+        """SELECT text FROM messages WHERE ticket_id = ? AND role = 'user'
+           ORDER BY id DESC LIMIT ?""",
+        (ticket_id, MESSAGES_FOR_SEARCH),
+    ).fetchall()
+    newest_text = rows[0]["text"]
+    recent_text = " ".join(row["text"] for row in rows)
+    wants_refund = re.search(REFUND_REQUEST_PATTERN, recent_text, re.IGNORECASE)
+    named_order = re.search(r"ORD-\d{4}", newest_text, re.IGNORECASE)
+
+    if named_order:
+        order_id = named_order.group().upper()
+    else:
+        order_id = get_ticket(connection, ticket_id)["current_order_id"]
+    if order_id is None and wants_refund:
+        text = "Please send me the order ID, such as ORD-1234."
+        return LoopResult(basic_text=text, basic_mode=True)
+    if order_id is None:
+        return LoopResult(
+            problem="the AI model is not available right now", basic_mode=True
+        )
+    return check_order_without_model(connection, ticket_id, order_id, wants_refund)
+
+
+def check_order_without_model(connection, ticket_id, order_id, wants_refund):
+    """Check one order, and prepare its refund if the user asked for that."""
+    order = eligibility.load_order_facts(connection, order_id)
+    if order is None:
+        return LoopResult(basic_text=f"Order {order_id} does not exist.", basic_mode=True)
+    in_transit = order["shipment_status"] == "in_transit"
+    arguments = {
+        "order_id": order_id,
+        "action": "cancel_and_refund" if in_transit else "refund",
+    }
+    checked = run_one_tool(connection, ticket_id, "check_eligibility", arguments)
+    if checked.result["decision"] == "approved" and wants_refund:
+        arguments = {"eligibility_id": checked.result["eligibility_id"]}
+        prepared = run_one_tool(connection, ticket_id, "execute_refund", arguments)
+        return LoopResult(
+            pending_action_id=prepared.pending_action_id,
+            warning=checked.warning,
+            basic_mode=True,
+        )
+    update_status_after_reply(connection, ticket_id, "ACTION_UPDATE")
+    citations = " ".join(checked.result["citations"])
+    text = f"{order_id}: {checked.result['reason']} {citations}"
+    return LoopResult(basic_text=text, warning=checked.warning, basic_mode=True)
 
 
 # --- Checking the reply before the user sees it ---
@@ -523,6 +586,8 @@ def main():
         print("USER: ", user_text)
         reply = run_turn(connection, ticket_id, user_text)
         print("AGENT:", reply.text)
+        if reply.basic_mode:
+            print("(basic mode, without the AI model)")
         if reply.warning:
             print("WARNING:", reply.warning)
     print("Ticket status:", get_ticket(connection, ticket_id)["status"])

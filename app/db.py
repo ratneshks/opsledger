@@ -230,6 +230,18 @@ def build_database(connection):
     connection.commit()
 
 
+def rebuild_database(connection):
+    """Remove every table and build the demo data again."""
+    connection.execute("PRAGMA foreign_keys = OFF")
+    tables = connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table'"
+    ).fetchall()
+    for table in tables:
+        connection.execute(f"DROP TABLE {table['name']}")
+    connection.execute("PRAGMA foreign_keys = ON")
+    build_database(connection)
+
+
 def add_accounts(connection):
     """Save the demo accounts, with a made-up email for each."""
     for account_id, name, tier, region in ACCOUNTS:

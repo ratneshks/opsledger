@@ -22,6 +22,13 @@ MAX_EXTRA_WAIT_SECONDS = 0.2  # Random, so many retries do not all arrive togeth
 SECOND_CLICK_WAIT_SECONDS = 20
 SECOND_CLICK_CHECK_SECONDS = 0.2
 
+# The payment service's answers, in words for the user.
+PAYMENT_STATUS_TEXT = {
+    "PAID": "the money was sent",
+    "VOIDED": "this payment is blocked for good",
+    "NOT_FOUND": "no money was sent",
+}
+
 
 class PendingActionView(BaseModel):
     """Everything the approval pop-up shows."""
@@ -40,6 +47,7 @@ class ActionResult(BaseModel):
 
     status: str
     text: str
+    ticket_status: str
 
 
 # --- Before the click ---
@@ -253,7 +261,12 @@ def read_action_result(connection, action_id):
     """Read the saved result of an action."""
     action = load_action(connection, action_id)
     text = action["result_text"] or "This refund is still running. Please wait."
-    return ActionResult(status=action["status"], text=text)
+    ticket = connection.execute(
+        "SELECT status FROM tickets WHERE id = ?", (action["ticket_id"],)
+    ).fetchone()
+    return ActionResult(
+        status=action["status"], text=text, ticket_status=ticket["status"]
+    )
 
 
 # --- Moving the money ---
@@ -317,7 +330,7 @@ def try_payment(connection, action, attempt, chaos_on):
     except payments.PaymentTimeout:
         log_progress(connection, action, f"{name}: timed out.")
     else:
-        log_progress(connection, action, f"{name}: {status}.")
+        log_progress(connection, action, f"{name}: {PAYMENT_STATUS_TEXT[status]}.")
         return status == "PAID"
     # A failed call proves nothing, so ask the service what really happened.
     return was_payment_made(connection, action)
@@ -330,7 +343,8 @@ def was_payment_made(connection, action):
     except (payments.PaymentUnavailable, payments.PaymentTimeout):
         # Still not known. Trying again with the same key is safe.
         return False
-    log_progress(connection, action, f"Payment service says: {status}.")
+    message = f"Asked the payment service: {PAYMENT_STATUS_TEXT[status]}."
+    log_progress(connection, action, message)
     return status == "PAID"
 
 
@@ -340,7 +354,8 @@ def stop_payment(connection, action):
         status = payments.void_payment(connection, action["idempotency_key"])
     except (payments.PaymentUnavailable, payments.PaymentTimeout):
         return "UNKNOWN"
-    log_progress(connection, action, f"Payment stopped. Final status: {status}.")
+    message = f"Stopped trying: {PAYMENT_STATUS_TEXT[status]}."
+    log_progress(connection, action, message)
     return "PAID" if status == "PAID" else "NOT_PAID"
 
 
