@@ -323,6 +323,12 @@ def write_policy_text(hits):
             f"(effective {section.effective_date}, replaces: {section.replaces})\n"
             f"{section.text}"
         )
+        replacing_document = retrieval.find_replacing_document(section)
+        if replacing_document:
+            blocks.append(
+                f"NOTE: the section above is partly replaced by {replacing_document}. "
+                "Always give both rules, and say which orders each one covers."
+            )
     return "\n\n".join(blocks) or "No section matched."
 
 

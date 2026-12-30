@@ -2,7 +2,12 @@
 
 import unittest
 
-from app.retrieval import find_section, make_citation, search_policies
+from app.retrieval import (
+    find_replacing_document,
+    find_section,
+    make_citation,
+    search_policies,
+)
 
 # question, section that must be found
 SAMPLE_QUESTIONS = [
@@ -38,6 +43,12 @@ class RetrievalTests(unittest.TestCase):
 
     def test_nonsense_finds_nothing(self):
         self.assertEqual(search_policies("xyzzy plugh"), [])
+
+    def test_replaced_rule_is_marked(self):
+        old_rule = find_section("Refund Policy", "2.2")
+        other_rule = find_section("Refund Policy", "2.1")
+        self.assertIn("Refund Policy Addendum", find_replacing_document(old_rule))
+        self.assertIsNone(find_replacing_document(other_rule))
 
     def test_find_section(self):
         self.assertIn("15%", find_section("Refund Policy", "2.2").text)

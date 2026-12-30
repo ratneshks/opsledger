@@ -141,6 +141,14 @@ def add_replacement_pairs(top_hits, all_hits):
     return result
 
 
+def find_replacing_document(section):
+    """Return the name and date of a newer document that replaces part of this section."""
+    for other in SECTIONS:
+        if f"[{other.replaces}]" == make_citation(section):
+            return f"{other.document} ({other.effective_date})"
+    return None
+
+
 def find_section(document, number):
     """Return one section, or None if it does not exist."""
     for section in SECTIONS:
