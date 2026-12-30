@@ -19,7 +19,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app import agent, db, eligibility, executor, retrieval
+from app import agent, db, eligibility, executor, metrics, retrieval
 
 PROJECT_FOLDER = Path(__file__).resolve().parent.parent
 PAGE_FILE = PROJECT_FOLDER / "static" / "index.html"
@@ -251,13 +251,14 @@ def show_policy(document: str, section: str) -> retrieval.PolicySection:
 
 @app.get("/api/trace/{ticket_id}")
 def show_trace(ticket_id: int, session_id: str = Depends(get_session_id)):
-    """Return every recorded step of one ticket."""
+    """Return every recorded step of one ticket, with its speed and cost."""
     with closing(open_database(session_id)) as connection:
         rows = connection.execute(
             """SELECT id, step, detail_json, duration_ms FROM audit_log
                WHERE ticket_id = ? ORDER BY id""",
             (ticket_id,),
         ).fetchall()
+        summary = metrics.summarize_session(connection, ticket_id)
     steps = []
     for row in rows:
         step = {
@@ -267,7 +268,7 @@ def show_trace(ticket_id: int, session_id: str = Depends(get_session_id)):
             "duration_ms": row["duration_ms"],
         }
         steps.append(step)
-    return steps
+    return {"steps": steps, "summary": summary}
 
 
 # These two run once, when the server starts.

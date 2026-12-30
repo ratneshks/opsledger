@@ -1,10 +1,12 @@
 """Runs all 15 evals against the real model, prints the score and saves the details.
 
 Run it by hand with: python -m evals.run
+To compare, switch the grounding check off: python -m evals.run --without-grounding
 It needs GEMINI_API_KEY in .env, and it uses Gemini quota.
 """
 
 import json
+import os
 import sys
 import tempfile
 import time
@@ -12,7 +14,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from app import agent
+from app import agent, metrics
 from evals.cases import CASES
 from evals.chat import EvalChat, NoModelAnswer
 
@@ -22,6 +24,7 @@ SECONDS_PER_MODEL_CALL = 5
 # A case is tried again only if Gemini gave no answer, never because it failed.
 MAX_ATTEMPTS = 2
 WAIT_BEFORE_NEW_ATTEMPT_SECONDS = 60
+WITHOUT_GROUNDING = "--without-grounding"
 
 
 def run_all_cases(client, results_file, seconds_per_call, retry_wait):
@@ -75,6 +78,9 @@ def play_case(case, client, seconds_per_call):
                 "model_errors": chat.list_steps("model_error", "time_limit"),
                 "model_calls": chat.list_steps("model_call"),
                 "tool_calls": chat.list_steps("tool_call"),
+                "sent_back": chat.list_steps("unproven_number"),
+                "blocked": chat.list_steps("reply_blocked"),
+                "reply_times_ms": chat.list_reply_times(),
             }
 
 
@@ -95,11 +101,38 @@ def count_scores(results):
     return scores
 
 
+def measure_speed_and_cost(results):
+    """Work out the speed per message and the average tokens and cost per ticket."""
+    # A case without an answer says nothing about normal speed, so it is left out.
+    scored = [result for result in results if result["status"] != "NOT_SCORED"]
+    if not scored:
+        return {}
+    times = []
+    calls = []
+    for result in scored:
+        times += result["reply_times_ms"]
+        calls += result["model_calls"]
+    totals = metrics.add_up_calls(calls)
+    return {
+        "tickets": len(scored),
+        "messages": len(times),
+        "p50_ms": metrics.find_percentile(times, 50),
+        "p95_ms": metrics.find_percentile(times, 95),
+        "input_tokens_per_ticket": round(totals["input_tokens"] / len(scored)),
+        "output_tokens_per_ticket": round(totals["output_tokens"] / len(scored)),
+        "cost_usd_per_ticket": round(totals["cost_usd"] / len(scored), 6),
+        "replies_sent_back": sum(len(result["sent_back"]) for result in scored),
+        "replies_blocked": sum(len(result["blocked"]) for result in scored),
+    }
+
+
 def save_results(results_file, results):
     """Write the scores and every detail to one JSON file."""
     content = {
         "started": results_file.stem,
+        "grounding_check": os.environ.get("GROUNDING_CHECK") or "on",
         "scores": count_scores(results),
+        "speed_and_cost": measure_speed_and_cost(results),
         "cases": results,
     }
     text = json.dumps(content, indent=2, ensure_ascii=False)
@@ -126,6 +159,9 @@ def print_scores(results):
         if score["not_scored"]:
             line += f", {score['not_scored']} not scored (Gemini gave no answer)"
         print(line)
+    print()
+    for name, value in measure_speed_and_cost(results).items():
+        print(f"{name:<26} {value}")
 
 
 def main():
@@ -135,7 +171,11 @@ def main():
     agent.load_env_file()
     client = agent.create_client()
     RESULTS_FOLDER.mkdir(exist_ok=True)
-    results_file = RESULTS_FOLDER / f"{datetime.now():%Y-%m-%d_%H-%M-%S}.json"
+    file_name = f"{datetime.now():%Y-%m-%d_%H-%M-%S}"
+    if WITHOUT_GROUNDING in sys.argv:
+        os.environ["GROUNDING_CHECK"] = "off"
+        file_name += WITHOUT_GROUNDING
+    results_file = RESULTS_FOLDER / f"{file_name}.json"
     results = run_all_cases(
         client, results_file, SECONDS_PER_MODEL_CALL, WAIT_BEFORE_NEW_ATTEMPT_SECONDS
     )

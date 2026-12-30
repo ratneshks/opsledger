@@ -284,6 +284,7 @@ def run_refund(connection, action, chaos_on):
 
 def cancel_shipment(connection, action):
     """Cancel the shipment. Return False if it was not in transit any more."""
+    started = time.monotonic()
     cursor = connection.execute(
         """UPDATE shipments SET status = 'cancelled'
            WHERE order_id = ? AND status = 'in_transit'""",
@@ -292,14 +293,15 @@ def cancel_shipment(connection, action):
     connection.commit()
     if cursor.rowcount == 0:
         return False
-    log_progress(connection, action, "Shipment cancelled.")
+    log_progress(connection, action, "Shipment cancelled.", started)
     return True
 
 
-def log_progress(connection, action, message):
-    """Record one refund step. The page shows these while it waits."""
+def log_progress(connection, action, message, started):
+    """Record one refund step and its time. The page shows these while it waits."""
     detail = {"action_id": action["id"], "message": message}
-    db.log_step(connection, action["ticket_id"], "refund_step", detail)
+    duration_ms = int((time.monotonic() - started) * 1000)
+    db.log_step(connection, action["ticket_id"], "refund_step", detail, duration_ms)
 
 
 def pay_with_retries(connection, action, chaos_on):
@@ -308,13 +310,23 @@ def pay_with_retries(connection, action, chaos_on):
         if try_payment(connection, action, attempt, chaos_on):
             return "PAID"
         if attempt < MAX_PAYMENT_ATTEMPTS:
-            extra_wait = random.uniform(0, MAX_EXTRA_WAIT_SECONDS)
-            time.sleep(RETRY_WAIT_SECONDS[attempt - 1] + extra_wait)
+            wait_before_retry(connection, action, attempt)
     return stop_payment(connection, action)
+
+
+def wait_before_retry(connection, action, attempt):
+    """Wait a little longer after each failure, and record the wait."""
+    wait_seconds = RETRY_WAIT_SECONDS[attempt - 1]
+    wait_seconds += random.uniform(0, MAX_EXTRA_WAIT_SECONDS)
+    time.sleep(wait_seconds)
+    detail = {"action_id": action["id"], "after_attempt": attempt}
+    wait_ms = int(wait_seconds * 1000)
+    db.log_step(connection, action["ticket_id"], "retry_wait", detail, wait_ms)
 
 
 def try_payment(connection, action, attempt, chaos_on):
     """Make one payment call. Return True only if we know the money was sent."""
+    started = time.monotonic()
     name = f"Payment attempt {attempt} of {MAX_PAYMENT_ATTEMPTS}"
     try:
         status = payments.send_refund(
@@ -326,11 +338,11 @@ def try_payment(connection, action, attempt, chaos_on):
             chaos_on,
         )
     except payments.PaymentUnavailable:
-        log_progress(connection, action, f"{name}: service unavailable (503).")
+        log_progress(connection, action, f"{name}: service unavailable (503).", started)
     except payments.PaymentTimeout:
-        log_progress(connection, action, f"{name}: timed out.")
+        log_progress(connection, action, f"{name}: timed out.", started)
     else:
-        log_progress(connection, action, f"{name}: {PAYMENT_STATUS_TEXT[status]}.")
+        log_progress(connection, action, f"{name}: {PAYMENT_STATUS_TEXT[status]}.", started)
         return status == "PAID"
     # A failed call proves nothing, so ask the service what really happened.
     return was_payment_made(connection, action)
@@ -338,24 +350,26 @@ def try_payment(connection, action, attempt, chaos_on):
 
 def was_payment_made(connection, action):
     """Ask the payment service if this key was paid."""
+    started = time.monotonic()
     try:
         status = payments.get_payment_status(connection, action["idempotency_key"])
     except (payments.PaymentUnavailable, payments.PaymentTimeout):
         # Still not known. Trying again with the same key is safe.
         return False
     message = f"Asked the payment service: {PAYMENT_STATUS_TEXT[status]}."
-    log_progress(connection, action, message)
+    log_progress(connection, action, message, started)
     return status == "PAID"
 
 
 def stop_payment(connection, action):
     """Void the key, so a late payment can never arrive after we undo the order."""
+    started = time.monotonic()
     try:
         status = payments.void_payment(connection, action["idempotency_key"])
     except (payments.PaymentUnavailable, payments.PaymentTimeout):
         return "UNKNOWN"
     message = f"Stopped trying: {PAYMENT_STATUS_TEXT[status]}."
-    log_progress(connection, action, message)
+    log_progress(connection, action, message, started)
     return "PAID" if status == "PAID" else "NOT_PAID"
 
 
@@ -376,6 +390,7 @@ def restore_shipment(connection, action):
     """Undo the cancellation. Return True if the shipment is on its way again."""
     if action["action"] != "cancel_and_refund":
         return True  # Nothing was cancelled, so there is nothing to undo.
+    started = time.monotonic()
     connection.execute(
         """UPDATE shipments SET status = 'in_transit'
            WHERE order_id = ? AND status = 'cancelled'""",
@@ -387,7 +402,7 @@ def restore_shipment(connection, action):
     ).fetchone()
     if shipment["status"] != "in_transit":
         return False
-    log_progress(connection, action, "Shipment restored.")
+    log_progress(connection, action, "Shipment restored.", started)
     return True
 
 

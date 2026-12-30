@@ -87,6 +87,16 @@
     dialog dd { margin: 0; }
     dialog ul { margin: 4px 0 16px; padding-left: 20px; }
     #policy-text { white-space: pre-wrap; }
+    #trace-dialog { width: min(760px, 94vw); max-height: 88vh; }
+    #trace-steps { margin: 12px 0; border-bottom: 1px solid var(--line); }
+    #trace-steps details { border-top: 1px solid var(--line); }
+    #trace-steps summary { padding: 7px 4px; cursor: pointer; overflow-wrap: anywhere; }
+    .step-time { float: right; margin-left: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .step-problem { color: var(--bad); }
+    #trace-steps pre {
+      max-height: 300px; margin: 0 0 10px; padding: 10px; overflow: auto; font-size: 13px;
+      white-space: pre-wrap; overflow-wrap: anywhere; background: var(--back); border-radius: 6px;
+    }
     .buttons { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 
     @media (max-width: 820px) {
@@ -119,6 +129,7 @@
         <button class="preset" data-preset="conflict">Conflicting policy</button>
         <button class="preset" data-preset="injection">Injection order</button>
         <button id="new-ticket-button">New ticket</button>
+        <button id="trace-button" disabled>Show trace</button>
         <span id="ticket-label">No ticket yet</span>
       </div>
       <div id="messages" aria-live="polite"></div>
@@ -162,6 +173,17 @@
     <p id="policy-dates"></p>
     <p id="policy-text"></p>
     <div class="buttons"><button id="policy-close-button">Close</button></div>
+  </dialog>
+
+  <dialog id="trace-dialog" aria-labelledby="trace-title">
+    <h2 id="trace-title">What happened on this ticket</h2>
+    <dl>
+      <dt>This ticket</dt><dd id="trace-cost"></dd>
+      <dt>Reply time</dt><dd id="trace-speed"></dd>
+    </dl>
+    <span>Press a step to see its details.</span>
+    <div id="trace-steps"></div>
+    <div class="buttons"><button id="trace-close-button">Close</button></div>
   </dialog>
 
   <script>
@@ -287,6 +309,7 @@
     function showTicket(status) {
       const label = ticketId === null ? "No ticket yet" : "Ticket " + ticketId + ": " + status.replace("_", " ");
       find("ticket-label").textContent = label;
+      find("trace-button").disabled = ticketId === null;
     }
 
     function setBusy(isBusy) {
@@ -365,8 +388,8 @@
       const runningTicket = ticketId;
 
       async function check() {
-        const steps = await callServer("/api/trace/" + runningTicket);
-        for (const step of steps) {
+        const trace = await callServer("/api/trace/" + runningTicket);
+        for (const step of trace.steps) {
           if (step.step !== "refund_step" || shownSteps.has(step.id)) {
             continue;
           }
@@ -389,6 +412,77 @@
           await checkQuietly();
         },
       };
+    }
+
+    // --- Trace view ---
+
+    async function showTrace() {
+      const trace = await callServer("/api/trace/" + ticketId);
+      const cost = trace.summary.ticket;
+      find("trace-cost").textContent =
+        cost.model_calls + " AI calls, " + cost.input_tokens.toLocaleString() + " tokens in, " +
+        cost.output_tokens.toLocaleString() + " tokens out, $" + cost.cost_usd.toFixed(5);
+      find("trace-speed").textContent =
+        "p50 " + formatTime(trace.summary.p50_ms) + ", p95 " + formatTime(trace.summary.p95_ms) +
+        " (messages since the last reset: " + trace.summary.messages + ")";
+      find("trace-steps").replaceChildren(...trace.steps.map(makeTraceStep));
+      find("trace-dialog").showModal();
+    }
+
+    function formatTime(milliseconds) {
+      return milliseconds < 1000 ? milliseconds + " ms" : (milliseconds / 1000).toFixed(1) + " s";
+    }
+
+    function makeTraceStep(step) {
+      const time = document.createElement("span");
+      time.className = "step-time";
+      time.textContent = formatTime(step.duration_ms);
+      const title = document.createElement("summary");
+      title.append(time, describeStep(step));
+      if (isProblem(step)) {
+        title.className = "step-problem";
+      }
+      const detail = document.createElement("pre");
+      if (step.step === "retrieval") {
+        // Each found section becomes a button that opens its full text.
+        addTextWithCitations(detail, writeSearchResults(step.detail));
+      } else {
+        detail.textContent = JSON.stringify(step.detail, null, 2);
+      }
+      const box = document.createElement("details");
+      box.append(title, detail);
+      return box;
+    }
+
+    function describeStep(step) {
+      const detail = step.detail;
+      const titles = {
+        retrieval: () => "Search: found " + detail.sections.length + " policy sections",
+        model_call: () => "AI call: " + detail.model,
+        model_error: () => "AI call failed: " + detail.model + " (" + detail.error + ")",
+        time_limit: () => "Out of time: plain code takes over",
+        tool_call: () => "Tool: " + detail.tool + (detail.arguments.order_id ? " " + detail.arguments.order_id : ""),
+        model_reply: () => "AI reply, before our checks",
+        invented_approval: () => "Check: reply sent back, no approval exists",
+        unproven_number: () => "Check: reply sent back, not in the evidence: " + detail.numbers.join(", "),
+        reply_blocked: () => "Check: reply blocked, not in the evidence: " + detail.numbers.join(", "),
+        refund_step: () => "Refund: " + detail.message,
+        retry_wait: () => "Refund: waited before retry " + detail.after_attempt,
+        refund_error: () => "Refund stopped by an error: " + detail.error,
+        turn: () => "Reply sent. Total time for this message",
+      };
+      return titles[step.step] ? titles[step.step]() : step.step;
+    }
+
+    function isProblem(step) {
+      const problems = ["model_error", "time_limit", "invented_approval", "unproven_number", "reply_blocked", "refund_error"];
+      const failedPayment = step.step === "refund_step" && /503|timed out/.test(step.detail.message);
+      return problems.includes(step.step) || failedPayment;
+    }
+
+    function writeSearchResults(detail) {
+      const lines = detail.sections.map((section) => section.score.toFixed(2).padStart(5) + "  " + section.citation);
+      return "Searched for: " + detail.query + "\n\nScore  Section\n" + lines.join("\n");
     }
 
     // --- Tables ---
@@ -542,6 +636,8 @@
     find("later-button").addEventListener("click", () => find("approval-dialog").close());
     find("confirm-button").addEventListener("click", () => decide("confirm"));
     find("reject-button").addEventListener("click", () => decide("reject"));
+    find("trace-button").addEventListener("click", () => runFromTopBar(showTrace));
+    find("trace-close-button").addEventListener("click", () => find("trace-dialog").close());
     find("policy-close-button").addEventListener("click", () => find("policy-dialog").close());
 
     runFromTopBar(loadTables);

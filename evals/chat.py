@@ -9,7 +9,7 @@ import re
 import threading
 import time
 
-from app import agent, db, executor
+from app import agent, db, executor, metrics
 
 
 class NoModelAnswer(Exception):
@@ -84,6 +84,10 @@ class EvalChat:
         """Return the recorded details of these steps, oldest first."""
         rows = self.read_rows("SELECT step, detail_json FROM audit_log ORDER BY id")
         return [json.loads(row["detail_json"]) for row in rows if row["step"] in step_names]
+
+    def list_reply_times(self):
+        """Return how long each message took, in milliseconds."""
+        return metrics.read_reply_times(self.connection)
 
     def list_actions(self):
         """Return every approval as (order, amount, fee, status), oldest first."""
