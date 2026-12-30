@@ -193,6 +193,33 @@ class AgentTests(unittest.TestCase):
         self.assertIn("₹4,499.10", reply.text)
         self.assertEqual(self.get_action_statuses(), ["SUPERSEDED", "PENDING"])
 
+    def test_unproven_number_is_sent_back_to_the_model(self):
+        """A wrong rate goes back once, and the corrected reply is shown."""
+        wrong = "TYPE: POLICY_ANSWER\nThe fee is 20% of the price [Refund Policy §2.2]."
+        right = "TYPE: POLICY_ANSWER\nThe fee is 15% of the price [Refund Policy §2.2]."
+        reply = self.send(
+            "What is the restocking fee rate?",
+            [make_text_reply(wrong), make_text_reply(right)],
+        )
+        self.assertIn("15%", reply.text)
+        self.assertEqual(self.count_rows("escalations"), 0)
+
+    def test_unproven_number_is_blocked_the_second_time(self):
+        """If the model repeats a wrong rate, the user never sees it."""
+        wrong = "TYPE: POLICY_ANSWER\nThe fee is 20% of the price [Refund Policy §2.2]."
+        reply = self.send(
+            "What is the restocking fee rate?",
+            [make_text_reply(wrong), make_text_reply(wrong)],
+        )
+        self.assertNotIn("20%", reply.text)
+        self.assertIn("ESC-0001", reply.text)
+
+    def test_every_message_records_its_time(self):
+        """The speed figures need one 'turn' step for each message."""
+        self.send("Hello", [make_text_reply("TYPE: QUESTION\nWhat is your order ID?")])
+        rows = self.connection.execute("SELECT * FROM audit_log WHERE step = 'turn'")
+        self.assertEqual(len(rows.fetchall()), 1)
+
     def test_typing_yes_does_not_approve(self):
         self.request_refund("ORD-1002", 1)
         # No prepared replies: plain code must answer without asking the model.

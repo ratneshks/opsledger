@@ -16,7 +16,7 @@ from google import genai
 from google.genai import errors, types
 from pydantic import BaseModel
 
-from app import db, eligibility, executor, retrieval, tools
+from app import db, eligibility, executor, grounding, retrieval, tools
 
 ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
@@ -43,6 +43,12 @@ NO_APPROVAL_NOTE = (
     "NOTE FROM THE SYSTEM: no approval is waiting, so the user would see no Confirm button. "
     "If the user asked for this refund, call execute_refund with the newest eligibility_id. "
     "If not, answer again without saying that an approval is waiting."
+)
+UNPROVEN_NUMBER_NOTE = (
+    "NOTE FROM THE SYSTEM: these numbers in your answer are not in the sections you cited "
+    "or in a tool result: {numbers}. Answer again. Give only numbers from those sources, "
+    "with the right citation right after them. If only the user gave a number, do not "
+    "repeat it or draw a conclusion from it. State the rule and ask for the order ID."
 )
 TYPED_APPROVAL_PATTERN = r"\s*(yes|yep|ok|okay|sure|approve|approved|confirm|go ahead|do it)\b"
 TYPED_APPROVAL_MAX_WORDS = 6
@@ -184,10 +190,19 @@ def build_config(timeout_seconds):
 
 
 def run_turn(connection, ticket_id, user_text, client=None):
-    """Handle one user message from start to finish and return the reply."""
+    """Handle one user message, and record how long the whole reply took."""
+    started = time.monotonic()
     db.add_message(connection, ticket_id, "user", user_text)
+    reply = answer_message(connection, ticket_id, user_text, client)
+    db.add_message(connection, ticket_id, "model", reply.text)
+    detail = {"basic_mode": reply.basic_mode}
+    db.log_step(connection, ticket_id, "turn", detail, count_ms(started))
+    return reply
+
+
+def answer_message(connection, ticket_id, user_text, client):
+    """Find the answer to one user message: search, ask the model, check its reply."""
     if is_typed_approval(connection, ticket_id, user_text):
-        db.add_message(connection, ticket_id, "model", TYPED_APPROVAL_REPLY)
         return TurnReply(text=TYPED_APPROVAL_REPLY)
 
     escalations_before = list_escalation_numbers(connection, ticket_id)
@@ -206,7 +221,6 @@ def run_turn(connection, ticket_id, user_text, client=None):
         text = finish_reply(connection, ticket_id, result.model_text)
 
     text = add_new_escalations(connection, ticket_id, text, escalations_before)
-    db.add_message(connection, ticket_id, "model", text)
     return TurnReply(text=text, warning=result.warning, basic_mode=result.basic_mode)
 
 
@@ -371,16 +385,17 @@ def ask_models(connection, ticket_id, contents, client):
         calls_left=MAX_MODEL_CALLS, deadline=time.monotonic() + MAX_TURN_SECONDS
     )
     for model in [main_model, backup_model]:
-        started = time.monotonic()
         try:
             client = client or create_client()
             # A fresh copy of the chat, because one model may refuse another's signatures.
             return run_model_loop(
                 connection, ticket_id, client, model, list(contents), limits
             )
-        except (errors.APIError, httpx2.HTTPError, RuntimeError) as error:
+        except (errors.APIError, httpx2.HTTPError):
+            continue  # call_model() has already recorded what went wrong.
+        except RuntimeError as error:
             detail = {"model": model, "error": describe_error(error)}
-            db.log_step(connection, ticket_id, "model_error", detail, count_ms(started))
+            db.log_step(connection, ticket_id, "model_error", detail)
     return answer_without_model(connection, ticket_id)
 
 
@@ -394,6 +409,7 @@ def describe_error(error):
 def run_model_loop(connection, ticket_id, client, model, contents, limits):
     """Call the model and run its tools until it answers or a limit is reached."""
     warning = ""
+    was_sent_back = False
     while limits.calls_left > 0:
         seconds_left = limits.deadline - time.monotonic()
         if seconds_left < CALL_SECONDS:
@@ -403,11 +419,12 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
         reply = call_model(connection, ticket_id, client, model, contents)
         if not reply.function_calls:
             text = reply.text or ""
-            if not invents_approval(connection, ticket_id, text):
+            correction = find_correction(connection, ticket_id, text, was_sent_back)
+            if not correction:
                 return LoopResult(model_text=text, warning=warning)
-            db.log_step(connection, ticket_id, "invented_approval", {"model_text": text})
+            was_sent_back = True
             contents.append(reply.candidates[0].content)
-            contents.append(make_content("user", NO_APPROVAL_NOTE))
+            contents.append(make_content("user", correction))
             continue
 
         # Keep the whole message. It carries the thought signatures Gemini needs back.
@@ -429,6 +446,34 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
     return LoopResult(problem="this took too many steps", warning=warning)
 
 
+def find_correction(connection, ticket_id, text, was_sent_back):
+    """Return a note if the model must write its reply again. Otherwise return nothing."""
+    if invents_approval(connection, ticket_id, text):
+        db.log_step(connection, ticket_id, "invented_approval", {"model_text": text})
+        return NO_APPROVAL_NOTE
+    # One chance to correct a number. After that, finish_reply() blocks the reply.
+    if was_sent_back:
+        return ""
+    numbers = list_unproven_numbers(connection, ticket_id, text)
+    if not numbers:
+        return ""
+    detail = {"numbers": numbers, "model_text": text}
+    db.log_step(connection, ticket_id, "unproven_number", detail)
+    return UNPROVEN_NUMBER_NOTE.format(numbers=", ".join(numbers))
+
+
+def list_unproven_numbers(connection, ticket_id, model_text):
+    """Run the grounding check on a model reply, unless it is switched off."""
+    # Only the evals switch it off, to measure what the check is worth.
+    if os.environ.get("GROUNDING_CHECK") == "off":
+        return []
+    reply_type, text = split_reply_type(model_text)
+    if reply_type == "NOT_IN_POLICIES":
+        return []  # The user never sees this text.
+    text = split_joined_citations(text)
+    return grounding.find_unsupported_numbers(connection, ticket_id, text)
+
+
 def invents_approval(connection, ticket_id, text):
     """Check if the reply says an approval is waiting when our database has none."""
     if not re.search(WAITING_CLAIM_PATTERN, text, re.IGNORECASE):
@@ -437,10 +482,17 @@ def invents_approval(connection, ticket_id, text):
 
 
 def call_model(connection, ticket_id, client, model, contents):
-    """Make one call to the model and record its time and tokens."""
+    """Make one call to the model and record its time and tokens, or its error."""
     started = time.monotonic()
     config = build_config(CALL_SECONDS)
-    reply = client.models.generate_content(model=model, contents=contents, config=config)
+    try:
+        reply = client.models.generate_content(
+            model=model, contents=contents, config=config
+        )
+    except (errors.APIError, httpx2.HTTPError) as error:
+        detail = {"model": model, "error": describe_error(error)}
+        db.log_step(connection, ticket_id, "model_error", detail, count_ms(started))
+        raise  # ask_models() switches to the backup model.
     usage = reply.usage_metadata or types.GenerateContentResponseUsageMetadata()
     detail = {
         "model": model,
@@ -565,6 +617,9 @@ def finish_reply(connection, ticket_id, model_text):
         # The figures came from our own rules, so we can name those rules ourselves.
         text += "\nRules used: " + " ".join(rules)
 
+    numbers = list_unproven_numbers(connection, ticket_id, text)
+    if numbers:
+        return write_blocked_reply(connection, ticket_id, numbers)
     update_status_after_reply(connection, ticket_id, reply_type)
     return text
 
@@ -636,6 +691,18 @@ def write_dont_know_reply(connection, ticket_id, reason):
     )
     return (
         "I don't know, this isn't in our policies. "
+        f"I passed your question to a person. Your reference is {number}."
+    )
+
+
+def write_blocked_reply(connection, ticket_id, numbers):
+    """Hold back a reply with a number we cannot prove, and pass it to a person."""
+    db.log_step(connection, ticket_id, "reply_blocked", {"numbers": numbers})
+    order_id = get_ticket(connection, ticket_id)["current_order_id"]
+    reason = f"Number not proven: {', '.join(numbers)}"
+    number = db.open_escalation(connection, ticket_id, order_id, reason)
+    return (
+        "I could not prove every number in my answer, so I am not showing it. "
         f"I passed your question to a person. Your reference is {number}."
     )
 
