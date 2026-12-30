@@ -51,7 +51,7 @@ class FeeResult(BaseModel):
 
 def get_today():
     """Return the fixed demo date. This is the only place that reads it."""
-    return date.fromisoformat(os.environ.get("DEMO_DATE", DEFAULT_DEMO_DATE))
+    return date.fromisoformat(os.environ.get("DEMO_DATE") or DEFAULT_DEMO_DATE)
 
 
 def format_rupees(paise):
