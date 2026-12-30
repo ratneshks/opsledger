@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OpsLedger</title>
+</head>
+<body>
+  <h1>OpsLedger</h1>
+  <p>Server status: <span id="server-status">checking...</span></p>
+
+  <script>
+    // Ask the server if it is running, and show the answer as plain text.
+    async function showServerStatus() {
+      const statusText = document.getElementById("server-status");
+      try {
+        const response = await fetch("/health");
+        const health = await response.json();
+        statusText.textContent = health.status;
+      } catch (error) {
+        statusText.textContent = "not reachable";
+      }
+    }
+
+    showServerStatus();
+  </script>
+</body>
+</html>
