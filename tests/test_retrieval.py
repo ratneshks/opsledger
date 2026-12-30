@@ -44,6 +44,12 @@ class RetrievalTests(unittest.TestCase):
     def test_nonsense_finds_nothing(self):
         self.assertEqual(search_policies("xyzzy plugh"), [])
 
+    def test_finding_any_part_of_the_addendum_brings_all_of_it(self):
+        citations = find_citations_for("I bought it 20 days ago, what's my fee?")
+        self.assertIn("[Refund Policy §2.2]", citations)
+        self.assertIn("[Refund Policy Addendum §1.1]", citations)
+        self.assertIn("[Refund Policy Addendum §1.2]", citations)
+
     def test_replaced_rule_is_marked(self):
         old_rule = find_section("Refund Policy", "2.2")
         other_rule = find_section("Refund Policy", "2.1")

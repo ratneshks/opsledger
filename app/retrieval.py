@@ -124,20 +124,23 @@ def search_policies(query):
 
 
 def add_replacement_pairs(top_hits, all_hits):
-    """If a replaced rule or its replacement is found, make sure both are included."""
+    """If a replaced rule or its addendum is found, include the rule and the whole addendum."""
     scores = {make_citation(hit.section): hit.score for hit in all_hits}
-    found = {make_citation(hit.section) for hit in top_hits}
-    result = list(top_hits)
-    for replacing_section in SECTIONS:
-        old_citation = f"[{replacing_section.replaces}]"
-        new_citation = make_citation(replacing_section)
-        if old_citation not in found and new_citation not in found:
-            continue
+    needed_citations = set()
+    for hit in top_hits:
         for section in SECTIONS:
-            citation = make_citation(section)
-            already_added = any(hit.section == section for hit in result)
-            if citation in (old_citation, new_citation) and not already_added:
-                result.append(SearchHit(section=section, score=scores.get(citation, 0)))
+            old_citation = f"[{section.replaces}]"
+            found_old_rule = make_citation(hit.section) == old_citation
+            found_addendum = hit.section.document == section.document
+            if section.replaces != "nothing" and (found_old_rule or found_addendum):
+                needed_citations.update([old_citation, make_citation(section)])
+
+    result = list(top_hits)
+    already_added = {make_citation(hit.section) for hit in top_hits}
+    for section in SECTIONS:
+        citation = make_citation(section)
+        if citation in needed_citations and citation not in already_added:
+            result.append(SearchHit(section=section, score=scores.get(citation, 0)))
     return result
 
 
