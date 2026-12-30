@@ -168,6 +168,12 @@ def find_replacing_document(section):
     return None
 
 
+def find_general_rule(section):
+    """Return the citation of the rule this section is an exception to, or None."""
+    match = re.search(r"exception to (.+ §\d+\.\d+)", section.text)
+    return f"[{match.group(1)}]" if match else None
+
+
 def find_section(document, number):
     """Return one section, or None if it does not exist."""
     for section in SECTIONS:

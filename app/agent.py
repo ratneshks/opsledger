@@ -68,8 +68,6 @@ POLICY ANSWERS
   answered, use NOT_IN_POLICIES. Do not guess.
 - If a newer section replaces part of an older one, give both rules and say which orders
   each one covers.
-- If a section is an exception to another one, give the general rule and the exception,
-  each with its own citation.
 - Put the citation right after every claim and every figure, exactly like this:
   [Refund Policy §1.1]. One section per pair of brackets.
 
@@ -340,6 +338,12 @@ def write_policy_text(hits):
             blocks.append(
                 f"NOTE: the section above is partly replaced by {replacing_document}. "
                 "Always give both rules, and say which orders each one covers."
+            )
+        general_rule = retrieval.find_general_rule(section)
+        if general_rule:
+            blocks.append(
+                f"NOTE: the section above is an exception to {general_rule}. If you use it, "
+                f"first give the general rule and cite {general_rule}, then the exception."
             )
     return "\n\n".join(blocks) or "No section matched."
 

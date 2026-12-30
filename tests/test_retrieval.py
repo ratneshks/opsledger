@@ -3,6 +3,7 @@
 import unittest
 
 from app.retrieval import (
+    find_general_rule,
     find_replacing_document,
     find_section,
     make_citation,
@@ -62,6 +63,11 @@ class RetrievalTests(unittest.TestCase):
         other_rule = find_section("Refund Policy", "2.1")
         self.assertIn("Refund Policy Addendum", find_replacing_document(old_rule))
         self.assertIsNone(find_replacing_document(other_rule))
+
+    def test_exception_names_its_general_rule(self):
+        exception = find_section("Account Tier Rules", "3.1")
+        self.assertEqual(find_general_rule(exception), "[Refund Policy §2.1]")
+        self.assertIsNone(find_general_rule(find_section("Refund Policy", "2.1")))
 
     def test_find_section(self):
         self.assertIn("15%", find_section("Refund Policy", "2.2").text)
