@@ -81,7 +81,8 @@ def split_into_words(text):
     """Turn text into simple lowercase words, so 'Fees' and 'fee' match."""
     words = []
     for word in re.findall(r"[a-z0-9]+", text.lower()):
-        if word in COMMON_WORDS:
+        # Single letters are leftovers, such as the "s" in "it's".
+        if word in COMMON_WORDS or len(word) == 1:
             continue
         if len(word) > 3 and word.endswith("s"):
             word = word[:-1]
@@ -103,9 +104,10 @@ SEARCH_INDEX = BM25Plus(SECTION_WORDS)
 
 
 def build_search_query(user_messages, order_words):
-    """Join the recent messages and the current order's details into one query."""
-    # A follow-up such as "What about ORD-1002?" finds nothing without this.
-    return " ".join(user_messages + [order_words])
+    """Join the recent messages (newest first) and the current order's details."""
+    # A follow-up such as "What about ORD-1002?" finds nothing without the older ones.
+    # The newest message is added twice, so that it counts the most.
+    return " ".join(user_messages[:1] + user_messages + [order_words])
 
 
 def search_policies(query):

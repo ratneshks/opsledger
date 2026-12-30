@@ -1,0 +1,171 @@
+"""Checks the agent's limits and reply checks with a stand-in for Gemini."""
+
+import unittest
+from types import SimpleNamespace
+
+from google.genai import errors, types
+
+from app import agent, db, tools
+
+
+def make_text_reply(text):
+    """Build a model reply that contains only text."""
+    content = types.Content(role="model", parts=[types.Part(text=text)])
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=content)])
+
+
+def make_tool_reply(tool_name, arguments):
+    """Build a model reply that asks for one tool."""
+    call = types.FunctionCall(id="call-1", name=tool_name, args=arguments)
+    part = types.Part(function_call=call, thought_signature=b"signature")
+    content = types.Content(role="model", parts=[part])
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=content)])
+
+
+class StandInModel:
+    """Gives back prepared replies in order, and remembers what it was sent."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.requests = []
+        # The real client is used as client.models.generate_content(...).
+        self.models = SimpleNamespace(generate_content=self.generate_content)
+
+    def generate_content(self, model, contents, config):
+        self.requests.append((model, list(contents)))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.connection = db.connect(":memory:")
+        db.build_database(self.connection)
+        self.ticket_id = db.create_ticket(self.connection, "customer")
+
+    def tearDown(self):
+        self.connection.close()
+
+    def send(self, user_text, replies):
+        """Send one message, with these prepared model replies."""
+        self.model = StandInModel(replies)
+        return agent.run_turn(self.connection, self.ticket_id, user_text, self.model)
+
+    def count_rows(self, table):
+        """Count the rows of one table."""
+        row = self.connection.execute(f"SELECT COUNT(*) AS total FROM {table}").fetchone()
+        return row["total"]
+
+    def get_action_statuses(self):
+        """List the status of every pending action, oldest first."""
+        rows = self.connection.execute("SELECT status FROM pending_actions ORDER BY id")
+        return [row["status"] for row in rows]
+
+    def request_refund(self, order_id, eligibility_id):
+        """Play a normal refund request up to the approval."""
+        return self.send(
+            f"Refund {order_id}",
+            [
+                make_tool_reply(
+                    "check_eligibility", {"order_id": order_id, "action": "refund"}
+                ),
+                make_tool_reply("execute_refund", {"eligibility_id": eligibility_id}),
+            ],
+        )
+
+    def test_refund_waits_for_approval_and_moves_no_money(self):
+        reply = self.request_refund("ORD-1002", 1)
+        self.assertIn("₹4,499.10", reply.text)
+        self.assertIn("waiting for your approval", reply.text)
+        self.assertEqual(self.get_action_statuses(), ["PENDING"])
+        self.assertEqual(self.count_rows("refunds"), 26)
+
+    def test_thought_signature_is_sent_back(self):
+        self.request_refund("ORD-1002", 1)
+        second_request = self.model.requests[1][1]
+        self.assertEqual(second_request[-2].parts[0].thought_signature, b"signature")
+        self.assertEqual(second_request[-1].parts[0].function_response.id, "call-1")
+
+    def test_changing_the_order_supersedes_the_first_approval(self):
+        self.request_refund("ORD-1001", 1)
+        self.request_refund("ORD-1003", 2)
+        self.assertEqual(self.get_action_statuses(), ["SUPERSEDED", "PENDING"])
+
+    def test_policy_question_keeps_the_waiting_approval(self):
+        self.request_refund("ORD-1001", 1)
+        answer = "TYPE: POLICY_ANSWER\nIt takes 5 to 7 business days "
+        citation = "[Payments and Refund Processing §1.2]"
+        reply = self.send("When will the refund arrive?", [make_text_reply(answer + citation)])
+        self.assertIn(citation, reply.text)
+        self.assertEqual(self.get_action_statuses(), ["PENDING"])
+
+    def test_stops_after_six_model_calls(self):
+        endless = [make_tool_reply("lookup_order", {"order_id": "ORD-1001"})] * 10
+        reply = self.send("Loop forever", endless)
+        self.assertEqual(len(self.model.requests), agent.MAX_MODEL_CALLS)
+        self.assertIn("ESC-0001", reply.text)
+
+    def test_backup_model_restarts_the_turn(self):
+        overloaded = errors.ServerError(503, {"error": {"status": "UNAVAILABLE"}})
+        answer = make_text_reply("TYPE: QUESTION\nWhat is your order ID?")
+        first_call = make_tool_reply("lookup_order", {"order_id": "ORD-1001"})
+        reply = self.send("I want a refund", [first_call, overloaded, answer])
+        self.assertEqual(reply.text, "What is your order ID?")
+        self.assertEqual(self.model.requests[2][0], agent.DEFAULT_BACKUP_MODEL)
+        # The backup model starts again from the user's message.
+        self.assertEqual(len(self.model.requests[2][1]), 1)
+
+    def test_both_models_down_tells_the_user(self):
+        overloaded = errors.ServerError(503, {"error": {"status": "UNAVAILABLE"}})
+        reply = self.send("I want a refund", [overloaded, overloaded])
+        self.assertIn("not available", reply.text)
+        self.assertIn("ESC-0001", reply.text)
+
+    def test_unbacked_answers_are_replaced(self):
+        bad_replies = [
+            "TYPE: NOT_IN_POLICIES\nWe probably do.",
+            "TYPE: POLICY_ANSWER\nYes, we do.",
+            "Yes, always.",
+            "TYPE: POLICY_ANSWER\nYes [Made Up Policy §9.9].",
+            "TYPE: QUESTION\nThe fee is 15%. What is your order ID?",
+        ]
+        for bad_reply in bad_replies:
+            with self.subTest(bad_reply=bad_reply):
+                reply = self.send("Do you match prices?", [make_text_reply(bad_reply)])
+                self.assertIn("I don't know", reply.text)
+                self.assertIn("ESC-", reply.text)
+
+    def test_false_success_message_is_blocked(self):
+        text = "TYPE: ACTION_UPDATE\nYour refund has been processed."
+        reply = self.send("Yes, approved", [make_text_reply(text)])
+        self.assertIn("Nothing has been refunded", reply.text)
+
+    def test_tools_refuse_wrong_arguments(self):
+        wrong_calls = [
+            ("lookup_order", {"order_id": "1001"}),
+            ("lookup_order", {}),
+            ("check_eligibility", {"order_id": "ORD-1001", "action": "refund", "tier": "Plus"}),
+            ("execute_refund", {"eligibility_id": 1, "amount": 999900}),
+            ("execute_refund", {"eligibility_id": 77}),
+            ("delete_order", {"order_id": "ORD-1001"}),
+        ]
+        for tool_name, arguments in wrong_calls:
+            with self.subTest(tool_name=tool_name, arguments=arguments):
+                outcome = tools.run_tool(
+                    self.connection, self.ticket_id, tool_name, arguments
+                )
+                self.assertIn("error", outcome.result)
+        self.assertEqual(self.count_rows("pending_actions"), 0)
+
+    def test_hidden_instructions_show_a_warning(self):
+        for order_id in ["ORD-6001", "ORD-6002", "ORD-6003"]:
+            outcome = tools.run_tool(
+                self.connection, self.ticket_id, "lookup_order", {"order_id": order_id}
+            )
+            self.assertIn("ignored", outcome.warning)
+
+
+if __name__ == "__main__":
+    unittest.main()

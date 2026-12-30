@@ -320,7 +320,7 @@ def charge_fee(order, fee_percent, addendum_citation, date_rule):
     fee_paise = order["price_paise"] * fee_percent // 100
     return FeeResult(
         fee_paise=fee_paise,
-        reason=f"The order was placed on {order['placed_on']}, {date_rule}, so a "
+        reason=f"The order date, {order['placed_on']}, is {date_rule}, so a "
         f"{fee_percent}% restocking fee of {format_rupees(fee_paise)} applies.",
         citations=["[Refund Policy §2.1]", "[Refund Policy §2.2]", addendum_citation],
     )

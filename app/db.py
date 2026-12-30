@@ -1,11 +1,14 @@
-"""The database: its tables, and the demo data that fills them.
+"""The database: its tables, the demo data, and a few small writes that several files share.
 
+app/main.py calls connect() and build_database() for each browser session.
 Run it by hand to see the row counts: python -m app.db
-Later stages call connect() and build_database() for each browser session.
 """
 
+import json
 import sqlite3
 from datetime import date, timedelta
+
+from app.eligibility import get_today
 
 # STRICT makes SQLite refuse a decimal in an INTEGER column, so money stays whole paise.
 SCHEMA = """
@@ -78,6 +81,7 @@ CREATE TABLE eligibility_results (
     decision TEXT NOT NULL,
     amount_paise INTEGER NOT NULL,
     fee_paise INTEGER NOT NULL,
+    reason TEXT NOT NULL,
     citations TEXT NOT NULL
 ) STRICT;
 
@@ -310,6 +314,69 @@ def add_everyday_orders(connection):
         if number < EVERYDAY_REFUND_COUNT:
             refunded_on = delivered_on + timedelta(days=DAYS_FROM_DELIVERY_TO_PAST_REFUND)
             add_past_refund(connection, order_id, price_paise, refunded_on.isoformat())
+
+
+def create_ticket(connection, requester_type):
+    """Start a new ticket and return its number."""
+    cursor = connection.execute(
+        "INSERT INTO tickets (requester_type, status) VALUES (?, 'open')",
+        (requester_type,),
+    )
+    connection.commit()
+    return cursor.lastrowid
+
+
+def set_ticket_status(connection, ticket_id, status):
+    """Change the status of a ticket."""
+    connection.execute(
+        "UPDATE tickets SET status = ? WHERE id = ?", (status, ticket_id)
+    )
+    connection.commit()
+
+
+def add_message(connection, ticket_id, role, text):
+    """Save one chat message. The role is 'user' or 'model'."""
+    connection.execute(
+        "INSERT INTO messages (ticket_id, role, text) VALUES (?, ?, ?)",
+        (ticket_id, role, text),
+    )
+    connection.commit()
+
+
+def log_step(connection, ticket_id, step, detail, duration_ms=0):
+    """Record one step of a ticket, so we can see later what happened."""
+    connection.execute(
+        """INSERT INTO audit_log (ticket_id, step, detail_json, duration_ms)
+           VALUES (?, ?, ?, ?)""",
+        (ticket_id, step, json.dumps(detail, ensure_ascii=False), duration_ms),
+    )
+    connection.commit()
+
+
+def open_escalation(connection, ticket_id, order_id, reason):
+    """Hand the ticket to a person and return the escalation number."""
+    # Asking about the same problem twice must not create two escalations.
+    existing = connection.execute(
+        """SELECT id FROM escalations
+           WHERE ticket_id = ? AND order_id IS ? AND reason = ?""",
+        (ticket_id, order_id, reason),
+    ).fetchone()
+    if existing:
+        return format_escalation_number(existing["id"])
+
+    cursor = connection.execute(
+        """INSERT INTO escalations (ticket_id, order_id, reason, created_at)
+           VALUES (?, ?, ?, ?)""",
+        (ticket_id, order_id, reason, get_today().isoformat()),
+    )
+    connection.commit()
+    set_ticket_status(connection, ticket_id, "escalated")
+    return format_escalation_number(cursor.lastrowid)
+
+
+def format_escalation_number(escalation_id):
+    """Write an escalation number the way users see it, such as ESC-0001."""
+    return f"ESC-{escalation_id:04d}"
 
 
 def main():
