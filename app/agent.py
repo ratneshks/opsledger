@@ -24,16 +24,24 @@ DEFAULT_BACKUP_MODEL = "gemini-3.1-flash-lite"
 
 MAX_MODEL_CALLS = 6
 MAX_TURN_SECONDS = 30
-MAX_CALL_SECONDS = 14  # Leaves enough of the 30 seconds for the backup model.
-MIN_CALL_SECONDS = 10  # Gemini refuses a time limit shorter than this.
+# Gemini refuses a time limit under 10 seconds. We use exactly that, because a call that
+# hangs would otherwise use up the backup model's share of the 30 seconds.
+CALL_SECONDS = 10
 MESSAGES_FOR_MODEL = 20
 MESSAGES_FOR_SEARCH = 3
 
-CITATION_PATTERN = r"\[[^\[\]]+ §\d+\.\d+\]"
+# Finds anything that looks like a citation, so a badly written one is checked too.
+CITATION_PATTERN = r"\[[^\[\]]*§[^\[\]]*\]"
 FIGURE_PATTERN = r"₹\s?\d|\d\s?%|\d+[ -]?(?:business |calendar )?days?"
 REFUND_DONE_PATTERN = (
     r"refund (?:has been|was|is) (?:processed|issued|completed|approved|sent)"
     r"|(?:have|has) (?:been )?refunded|successfully refunded"
+)
+TYPED_APPROVAL_PATTERN = r"\s*(yes|yep|ok|okay|sure|approve|approved|confirm|go ahead|do it)\b"
+TYPED_APPROVAL_MAX_WORDS = 6
+TYPED_APPROVAL_REPLY = (
+    "A chat message cannot approve a refund. Click Review, then Confirm or Reject. "
+    "Nothing has changed yet. [Payments and Refund Processing §2.1]"
 )
 REFUND_REQUEST_PATTERN = r"refund|cancel|return|money back"
 REPLY_TYPES = ["POLICY_ANSWER", "NOT_IN_POLICIES", "ACTION_UPDATE", "QUESTION"]
@@ -51,12 +59,15 @@ POLICY ANSWERS
 - Use only the policy sections and tool results you are given, never general knowledge.
 - A section about a similar topic is not an answer. If the exact question is not
   answered, use NOT_IN_POLICIES. Do not guess.
+- If a newer section replaces part of an older one, give both rules and say which orders
+  each one covers.
 - Put the citation right after every claim and every figure, exactly like this:
   [Refund Policy §1.1]. One section per pair of brackets.
 
 ORDERS
 - Never work out a date, a fee or a refund yourself. Only check_eligibility does that.
-- If someone asks about a fee or refund without an order ID, state the cited rules and
+- If TICKET STATE names an order, use it and do not ask for the order ID again.
+- If someone asks about a fee or refund and no order is named, state the cited rules and
   ask for the order ID.
 - For any question about the fee, refund or eligibility of a specific order, call
   check_eligibility and use its reason and citations. It needs only the order ID, so do
@@ -131,7 +142,8 @@ def list_tool_declarations():
     return [
         types.FunctionDeclaration(
             name="lookup_order",
-            description="Get the facts of one order: item, dates, shipment, past refunds.",
+            description="Get the facts of one order: item, dates, shipment, past refunds. "
+            "Not needed before check_eligibility, which finds these facts itself.",
             parameters_json_schema=tools.LookupOrderInput.model_json_schema(),
         ),
         types.FunctionDeclaration(
@@ -164,6 +176,10 @@ def build_config(timeout_seconds):
 def run_turn(connection, ticket_id, user_text, client=None):
     """Handle one user message from start to finish and return the reply."""
     db.add_message(connection, ticket_id, "user", user_text)
+    if is_typed_approval(connection, ticket_id, user_text):
+        db.add_message(connection, ticket_id, "model", TYPED_APPROVAL_REPLY)
+        return TurnReply(text=TYPED_APPROVAL_REPLY)
+
     escalations_before = list_escalation_numbers(connection, ticket_id)
     hits = search_for_turn(connection, ticket_id)
     contents = build_contents(connection, ticket_id, hits)
@@ -182,6 +198,17 @@ def run_turn(connection, ticket_id, user_text, client=None):
     text = add_new_escalations(connection, ticket_id, text, escalations_before)
     db.add_message(connection, ticket_id, "model", text)
     return TurnReply(text=text, warning=result.warning, basic_mode=result.basic_mode)
+
+
+def is_typed_approval(connection, ticket_id, user_text):
+    """Check if someone typed 'yes' instead of clicking Confirm."""
+    if executor.find_waiting_action(connection, ticket_id) is None:
+        return False
+    # Longer messages, questions and other orders go to the model as usual.
+    is_short = len(user_text.split()) <= TYPED_APPROVAL_MAX_WORDS
+    if not is_short or "?" in user_text or find_order_id(user_text):
+        return False
+    return re.match(TYPED_APPROVAL_PATTERN, user_text, re.IGNORECASE) is not None
 
 
 def get_ticket(connection, ticket_id):
@@ -272,11 +299,18 @@ def build_contents(connection, ticket_id, hits):
 
     final_text = (
         f"POLICY SECTIONS\n{write_policy_text(hits)}\n\n"
-        f"TICKET STATE\n{write_ticket_state(connection, ticket_id)}\n\n"
+        f"TICKET STATE\n{write_ticket_state(connection, ticket_id)}\n"
+        f"Order named in this message: {find_order_id(newest_message['text']) or 'none'}\n\n"
         f"USER MESSAGE\n{newest_message['text']}"
     )
     contents.append(make_content("user", final_text))
     return contents
+
+
+def find_order_id(text):
+    """Find an order ID in a message with plain code, or return None."""
+    match = re.search(r"ORD-\d{4}", text, re.IGNORECASE)
+    return match.group().upper() if match else None
 
 
 def write_policy_text(hits):
@@ -298,8 +332,8 @@ def write_ticket_state(connection, ticket_id):
     waiting = executor.find_waiting_action(connection, ticket_id)
     return (
         f"Requester: {ticket['requester_type']}\n"
-        f"Current order: {ticket['current_order_id'] or 'none yet'}\n"
-        f"Current request: {ticket['current_action'] or 'none yet'}\n"
+        f"Order from earlier messages: {ticket['current_order_id'] or 'none'}\n"
+        f"Request from earlier messages: {ticket['current_action'] or 'none'}\n"
         f"Waiting for a Confirm click: {'yes' if waiting else 'no'}"
     )
 
@@ -340,12 +374,11 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
     warning = ""
     while limits.calls_left > 0:
         seconds_left = limits.deadline - time.monotonic()
-        if seconds_left < MIN_CALL_SECONDS:
-            return LoopResult(problem="the AI model took too long", warning=warning)
+        if seconds_left < CALL_SECONDS:
+            db.log_step(connection, ticket_id, "time_limit", {"model": model})
+            return answer_without_model(connection, ticket_id)
         limits.calls_left -= 1
-        reply = call_model(
-            connection, ticket_id, client, model, contents, seconds_left
-        )
+        reply = call_model(connection, ticket_id, client, model, contents)
         if not reply.function_calls:
             return LoopResult(model_text=reply.text or "", warning=warning)
 
@@ -368,10 +401,10 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
     return LoopResult(problem="this took too many steps", warning=warning)
 
 
-def call_model(connection, ticket_id, client, model, contents, seconds_left):
+def call_model(connection, ticket_id, client, model, contents):
     """Make one call to the model and record its time and tokens."""
     started = time.monotonic()
-    config = build_config(min(MAX_CALL_SECONDS, seconds_left))
+    config = build_config(CALL_SECONDS)
     reply = client.models.generate_content(model=model, contents=contents, config=config)
     usage = reply.usage_metadata or types.GenerateContentResponseUsageMetadata()
     detail = {
@@ -407,7 +440,7 @@ def make_tool_result(function_call, result):
     return types.Part(function_response=function_response)
 
 
-# --- Basic mode: plain code answers when both models are down ---
+# --- Basic mode: plain code answers when the models are down or too slow ---
 
 
 def answer_without_model(connection, ticket_id):
@@ -420,11 +453,8 @@ def answer_without_model(connection, ticket_id):
     newest_text = rows[0]["text"]
     recent_text = " ".join(row["text"] for row in rows)
     wants_refund = re.search(REFUND_REQUEST_PATTERN, recent_text, re.IGNORECASE)
-    named_order = re.search(r"ORD-\d{4}", newest_text, re.IGNORECASE)
-
-    if named_order:
-        order_id = named_order.group().upper()
-    else:
+    order_id = find_order_id(newest_text)
+    if order_id is None:
         order_id = get_ticket(connection, ticket_id)["current_order_id"]
     if order_id is None and wants_refund:
         text = "Please send me the order ID, such as ORD-1234."
@@ -478,11 +508,14 @@ def split_reply_type(model_text):
 def finish_reply(connection, ticket_id, model_text):
     """Check the model's reply, and replace it if it is not backed by a policy."""
     reply_type, text = split_reply_type(model_text)
+    detail = {"reply_type": reply_type, "model_text": model_text}
+    db.log_step(connection, ticket_id, "model_reply", detail)
     if reply_type == "NOT_IN_POLICIES" or not text:
         return write_dont_know_reply(connection, ticket_id, "Not in the policies")
     if claims_refund_done(connection, ticket_id, text):
         return "Nothing has been refunded. A refund only happens after a click on Confirm."
 
+    text = split_joined_citations(text)
     citations = re.findall(CITATION_PATTERN, text)
     known_citations = list_known_citations(connection, ticket_id)
     unknown_citations = [item for item in citations if item not in known_citations]
@@ -498,6 +531,21 @@ def finish_reply(connection, ticket_id, model_text):
         text += "\nRules used: " + " ".join(rules)
 
     update_status_after_reply(connection, ticket_id, reply_type)
+    return text
+
+
+def split_joined_citations(text):
+    """Turn [Policy A §1.1, §1.2] into [Policy A §1.1] [Policy A §1.2]."""
+    # Models sometimes join citations. Each one must be checked separately.
+    for bracket in re.findall(CITATION_PATTERN, text):
+        document = ""
+        separate_citations = []
+        for part in re.split(r"[,;]\s*", bracket.strip("[]")):
+            name, _, number = part.partition("§")
+            # A part without a name belongs to the document named just before it.
+            document = name.strip() or document
+            separate_citations.append(f"[{document} §{number.strip()}]")
+        text = text.replace(bracket, " ".join(separate_citations))
     return text
 
 

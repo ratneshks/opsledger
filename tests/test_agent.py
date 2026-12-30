@@ -2,6 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from google.genai import errors, types
 
@@ -154,6 +155,34 @@ class AgentTests(unittest.TestCase):
                 reply = self.send("Do you match prices?", [make_text_reply(bad_reply)])
                 self.assertIn("I don't know", reply.text)
                 self.assertIn("ESC-", reply.text)
+
+    def test_joined_citations_are_split_and_each_is_checked(self):
+        question = "Does an Enterprise customer pay the restocking fee?"
+        text = "TYPE: POLICY_ANSWER\nNo [Refund Policy §2.1, Account Tier Rules §3.1]."
+        reply = self.send(question, [make_text_reply(text)])
+        self.assertIn("[Refund Policy §2.1] [Account Tier Rules §3.1]", reply.text)
+
+        text = "TYPE: POLICY_ANSWER\nNo [Account Tier Rules §2.1, §3.1]."
+        reply = self.send(question, [make_text_reply(text)])
+        self.assertIn("[Account Tier Rules §2.1] [Account Tier Rules §3.1]", reply.text)
+
+        for bad_citation in ["[Refund Policy §2.1, Made Up Policy §9.9]", "[§2.1]"]:
+            text = f"TYPE: POLICY_ANSWER\nNo {bad_citation}."
+            reply = self.send(question, [make_text_reply(text)])
+            self.assertIn("I don't know", reply.text)
+
+    def test_running_out_of_time_uses_basic_mode(self):
+        with mock.patch.object(agent, "MAX_TURN_SECONDS", 0):
+            reply = self.send("Refund ORD-1002", [])
+        self.assertTrue(reply.basic_mode)
+        self.assertIn("₹4,499.10", reply.text)
+
+    def test_typing_yes_does_not_approve(self):
+        self.request_refund("ORD-1002", 1)
+        # No prepared replies: plain code must answer without asking the model.
+        reply = self.send("Yes, approved, do it", [])
+        self.assertIn("cannot approve", reply.text)
+        self.assertEqual(self.get_action_statuses(), ["PENDING"])
 
     def test_false_success_message_is_blocked(self):
         text = "TYPE: ACTION_UPDATE\nYour refund has been processed."
