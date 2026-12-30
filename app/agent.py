@@ -37,6 +37,13 @@ REFUND_DONE_PATTERN = (
     r"refund (?:has been|was|is) (?:processed|issued|completed|approved|sent)"
     r"|(?:have|has) (?:been )?refunded|successfully refunded"
 )
+# The model can copy our own "waiting for your approval" message from earlier in the chat.
+WAITING_CLAIM_PATTERN = r"waiting for (?:your |an )?approval|click confirm to go ahead"
+NO_APPROVAL_NOTE = (
+    "NOTE FROM THE SYSTEM: no approval is waiting, so the user would see no Confirm button. "
+    "If the user asked for this refund, call execute_refund with the newest eligibility_id. "
+    "If not, answer again without saying that an approval is waiting."
+)
 TYPED_APPROVAL_PATTERN = r"\s*(yes|yep|ok|okay|sure|approve|approved|confirm|go ahead|do it)\b"
 TYPED_APPROVAL_MAX_WORDS = 6
 TYPED_APPROVAL_REPLY = (
@@ -386,7 +393,13 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
         limits.calls_left -= 1
         reply = call_model(connection, ticket_id, client, model, contents)
         if not reply.function_calls:
-            return LoopResult(model_text=reply.text or "", warning=warning)
+            text = reply.text or ""
+            if not invents_approval(connection, ticket_id, text):
+                return LoopResult(model_text=text, warning=warning)
+            db.log_step(connection, ticket_id, "invented_approval", {"model_text": text})
+            contents.append(reply.candidates[0].content)
+            contents.append(make_content("user", NO_APPROVAL_NOTE))
+            continue
 
         # Keep the whole message. It carries the thought signatures Gemini needs back.
         contents.append(reply.candidates[0].content)
@@ -405,6 +418,13 @@ def run_model_loop(connection, ticket_id, client, model, contents, limits):
         # All results go back together. Mixing calls and results gives a 400 error.
         contents.append(types.Content(role="user", parts=result_parts))
     return LoopResult(problem="this took too many steps", warning=warning)
+
+
+def invents_approval(connection, ticket_id, text):
+    """Check if the reply says an approval is waiting when our database has none."""
+    if not re.search(WAITING_CLAIM_PATTERN, text, re.IGNORECASE):
+        return False
+    return executor.find_waiting_action(connection, ticket_id) is None
 
 
 def call_model(connection, ticket_id, client, model, contents):
