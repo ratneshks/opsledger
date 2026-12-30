@@ -42,7 +42,7 @@ At the end of each stage, add to `EXPLAIN.md` (kept out of git):
 
 ## Never do these
 
-- Never write or edit README.md. I write all of it, including the post-mortem.
+- Never write or edit the post-mortem in README.md. I write that section myself.
 - Never read, print or commit `.env` or any API key.
 - Never edit an eval case or a test to make it pass. If one looks wrong, tell me.
 - Never special-case test order IDs in `app/`, except the seed data in `db.py`
