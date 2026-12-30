@@ -464,6 +464,7 @@
         tool_call: () => "Tool: " + detail.tool + (detail.arguments.order_id ? " " + detail.arguments.order_id : ""),
         model_reply: () => "AI reply, before our checks",
         invented_approval: () => "Check: reply sent back, no approval exists",
+        judged_without_order: () => "Check: reply sent back, it judged a case without an order",
         unproven_number: () => "Check: reply sent back, not in the evidence: " + detail.numbers.join(", "),
         reply_blocked: () => "Check: reply blocked, not in the evidence: " + detail.numbers.join(", "),
         refund_step: () => "Refund: " + detail.message,
@@ -475,7 +476,7 @@
     }
 
     function isProblem(step) {
-      const problems = ["model_error", "time_limit", "invented_approval", "unproven_number", "reply_blocked", "refund_error"];
+      const problems = ["model_error", "time_limit", "invented_approval", "judged_without_order", "unproven_number", "reply_blocked", "refund_error"];
       const failedPayment = step.step === "refund_step" && /503|timed out/.test(step.detail.message);
       return problems.includes(step.step) || failedPayment;
     }

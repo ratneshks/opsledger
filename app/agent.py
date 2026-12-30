@@ -50,6 +50,24 @@ UNPROVEN_NUMBER_NOTE = (
     "with the right citation right after them. If only the user gave a number, do not "
     "repeat it or draw a conclusion from it. State the rule and ask for the order ID."
 )
+# A verdict on the user's own case, such as "Yes, a fee applies to your return".
+VERDICT_PATTERN = (
+    r"^\s*(?:yes\b|no[,.!])|\bappl(?:y|ies|ied) to (?:you|your)\b"
+    r"|\byou(?:'ll| will| must| would| do| don't| won't| have to)(?: not)? (?:pay|get|owe|be)\b"
+    r"|\byour? (?:are|is|item is|order is|return is) (?:still |not |now )*"
+    r"(?:inside|outside|within|eligible|too late|in time)"
+    r"|\byour (?:restocking )?(?:fee|refund) (?:is|will|would)\b"
+)
+NO_ORDER_NOTE = (
+    "NOTE FROM THE SYSTEM: you judged the user's own case from dates or amounts they typed. "
+    "Only check_eligibility may do that. If you know the order ID, call it now. If not, "
+    "answer again: do not say yes or no and do not say what applies to them. State the rule "
+    "and ask for the order ID."
+)
+NO_ORDER_REPLY = (
+    "I can only work out your own fee, refund or return window from your order. "
+    "Please send me the order ID, such as ORD-1234."
+)
 TYPED_APPROVAL_PATTERN = r"\s*(yes|yep|ok|okay|sure|approve|approved|confirm|go ahead|do it)\b"
 TYPED_APPROVAL_MAX_WORDS = 6
 TYPED_APPROVAL_REPLY = (
@@ -451,15 +469,40 @@ def find_correction(connection, ticket_id, text, was_sent_back):
     if invents_approval(connection, ticket_id, text):
         db.log_step(connection, ticket_id, "invented_approval", {"model_text": text})
         return NO_APPROVAL_NOTE
-    # One chance to correct a number. After that, finish_reply() blocks the reply.
+    # One chance to correct the reply. After that, finish_reply() replaces it.
     if was_sent_back:
         return ""
+    if judges_without_order(connection, ticket_id, text):
+        db.log_step(connection, ticket_id, "judged_without_order", {"model_text": text})
+        return NO_ORDER_NOTE
     numbers = list_unproven_numbers(connection, ticket_id, text)
     if not numbers:
         return ""
     detail = {"numbers": numbers, "model_text": text}
     db.log_step(connection, ticket_id, "unproven_number", detail)
     return UNPROVEN_NUMBER_NOTE.format(numbers=", ".join(numbers))
+
+
+def judges_without_order(connection, ticket_id, model_text):
+    """Check if the model judged dates or amounts that the user typed, without a tool."""
+    if list_latest_rule_citations(connection, ticket_id):
+        return False  # The rules in eligibility.py were used on this ticket.
+    if not re.search(r"\d", find_newest_question(connection, ticket_id)):
+        return False  # A general question, such as "Does Enterprise pay the fee?".
+    reply_type, text = split_reply_type(model_text)
+    if reply_type == "NOT_IN_POLICIES":
+        return False
+    return re.search(VERDICT_PATTERN, text, re.IGNORECASE) is not None
+
+
+def find_newest_question(connection, ticket_id):
+    """Return the last message the user sent on this ticket."""
+    row = connection.execute(
+        """SELECT text FROM messages WHERE ticket_id = ? AND role = 'user'
+           ORDER BY id DESC LIMIT 1""",
+        (ticket_id,),
+    ).fetchone()
+    return row["text"]
 
 
 def list_unproven_numbers(connection, ticket_id, model_text):
@@ -602,6 +645,10 @@ def finish_reply(connection, ticket_id, model_text):
     if claims_refund_done(connection, ticket_id, text):
         return "Nothing has been refunded. A refund only happens after a click on Confirm."
 
+    if judges_without_order(connection, ticket_id, text):
+        update_status_after_reply(connection, ticket_id, "QUESTION")
+        return NO_ORDER_REPLY
+
     text = split_joined_citations(text)
     citations = re.findall(CITATION_PATTERN, text)
     known_citations = list_known_citations(connection, ticket_id)
@@ -681,14 +728,8 @@ def claims_refund_done(connection, ticket_id, text):
 
 def write_dont_know_reply(connection, ticket_id, reason):
     """Say we don't know and pass the question to a person."""
-    question = connection.execute(
-        """SELECT text FROM messages WHERE ticket_id = ? AND role = 'user'
-           ORDER BY id DESC LIMIT 1""",
-        (ticket_id,),
-    ).fetchone()
-    number = db.open_escalation(
-        connection, ticket_id, None, f"{reason}: {question['text']}"
-    )
+    question = find_newest_question(connection, ticket_id)
+    number = db.open_escalation(connection, ticket_id, None, f"{reason}: {question}")
     return (
         "I don't know, this isn't in our policies. "
         f"I passed your question to a person. Your reference is {number}."

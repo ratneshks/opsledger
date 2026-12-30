@@ -56,6 +56,7 @@ The app tries a second Gemini model. If that fails too, plain code reads the ord
 - The rules engine never reads customer notes, delivery instructions or gift messages, so text in them cannot change a decision.
 - A citation is only shown if that section was really found for this ticket. Otherwise the reply becomes "I don't know" and the question goes to a person.
 - Every number in a reply must be in the section it cites or in a tool result. If one isn't, the reply goes back to the model once. If it is still wrong, the user never sees it. Numbers that only the user gave don't count as proof.
+- The model may not say what applies to the user from dates or amounts they typed. Without an order, it can only state the rule and ask for the order ID.
 - If the model says a refund is done, or that an approval is waiting, the app checks the database before showing the message.
 - One message can use at most 6 model calls. If less than 10 seconds of its 30 remain, no new call is started.
 
@@ -110,7 +111,7 @@ Run the 15 evals. This needs a Gemini key and took 4 to 6 minutes in the last tw
 python -m evals.run
 ```
 
-Run the 60 unit tests. These need no key:
+Run the 62 unit tests. These need no key:
 
 ```
 python -m unittest discover -s tests

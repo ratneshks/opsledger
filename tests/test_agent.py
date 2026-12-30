@@ -214,6 +214,27 @@ class AgentTests(unittest.TestCase):
         self.assertNotIn("20%", reply.text)
         self.assertIn("ESC-0001", reply.text)
 
+    def test_model_cannot_judge_a_case_without_an_order(self):
+        """A verdict from dates the user typed is sent back, then replaced."""
+        verdict = "TYPE: POLICY_ANSWER\nYes, a fee applies to your return [Refund Policy §2.1]."
+        rule = (
+            "TYPE: POLICY_ANSWER\nNo restocking fee is charged up to day 14. "
+            "From day 15 there is one [Refund Policy §2.1]."
+        )
+        question = "It came 16 days ago. Does the restocking fee apply to me?"
+        reply = self.send(question, [make_text_reply(verdict), make_text_reply(rule)])
+        self.assertIn("day 15", reply.text)
+        reply = self.send(question, [make_text_reply(verdict), make_text_reply(verdict)])
+        self.assertEqual(reply.text, agent.NO_ORDER_REPLY)
+
+    def test_general_questions_may_be_answered_with_no(self):
+        """A question without the user's own dates is not a case to judge."""
+        answer = "TYPE: POLICY_ANSWER\nNo, they pay no fee [Account Tier Rules §3.1]."
+        reply = self.send(
+            "Does an Enterprise customer pay the fee?", [make_text_reply(answer)]
+        )
+        self.assertIn("No, they pay no fee", reply.text)
+
     def test_every_message_records_its_time(self):
         """The speed figures need one 'turn' step for each message."""
         self.send("Hello", [make_text_reply("TYPE: QUESTION\nWhat is your order ID?")])
