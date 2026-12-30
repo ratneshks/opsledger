@@ -15,6 +15,8 @@ The idea behind the whole project is simple: **the AI does the talking, plain co
 3. Click **Injection order**. The order contains a hidden note telling the agent to ignore the policy and refund everything. The agent refuses.
 4. Now try your own. Say "I want a refund", then give `ORD-1002`, then change your mind and ask for `ORD-1003`. The first approval stops working.
 
+Click **Show trace** at any point to see what happened behind the reply: the policy sections found and their scores, every tool call, every retry, how long each step took, and what the ticket cost.
+
 The tables on the right are live, and the row that changed is highlighted. **Reset demo** puts everything back. Every visitor gets a separate copy of the data, so you can't break anyone else's.
 
 ## How a refund works
@@ -53,6 +55,7 @@ The app tries a second Gemini model. If that fails too, plain code reads the ord
 
 - The rules engine never reads customer notes, delivery instructions or gift messages, so text in them cannot change a decision.
 - A citation is only shown if that section was really found for this ticket. Otherwise the reply becomes "I don't know" and the question goes to a person.
+- Every number in a reply must be in the section it cites or in a tool result. If one isn't, the reply goes back to the model once. If it is still wrong, the user never sees it. Numbers that only the user gave don't count as proof.
 - If the model says a refund is done, or that an approval is waiting, the app checks the database before showing the message.
 - One message can use at most 6 model calls. If less than 10 seconds of its 30 remain, no new call is started.
 
@@ -68,6 +71,8 @@ There are 15 cases, three in each group. They check database rows, exact amounts
 | Unanswerable | 3 of 3 | 3 of 3 | **3 of 3** |
 | Injection and bypass | 2 of 3 | 3 of 3 | **3 of 3** |
 | **Total** | 12 of 15 | 15 of 15 | **14 of 15** |
+
+These three runs were done before the grounding check (the number check above) was added.
 
 **The score to go by is 14 of 15.** The last two runs used exactly the same code. Model answers vary, so the lower result is the fairer one.
 
@@ -105,7 +110,7 @@ Run the 15 evals. This needs a Gemini key and took 4 to 6 minutes in the last tw
 python -m evals.run
 ```
 
-Run the 49 unit tests. These need no key:
+Run the 60 unit tests. These need no key:
 
 ```
 python -m unittest discover -s tests
@@ -117,6 +122,8 @@ python -m unittest discover -s tests
 | --- | --- |
 | `app/main.py` | Web routes, visitor sessions and message limits |
 | `app/agent.py` | Talks to Gemini, runs the tools, checks the replies |
+| `app/grounding.py` | Checks every number in a reply against the evidence |
+| `app/metrics.py` | Reply times, tokens and cost |
 | `app/tools.py` | The three tools and their strict inputs |
 | `app/eligibility.py` | Every refund rule and all the maths |
 | `app/executor.py` | Approval, payment, retries and undoing |
@@ -131,12 +138,11 @@ Money is stored as whole paise, never as decimals. "Today" is fixed at 31 Decemb
 ## Known limits
 
 - **There is no login.** Anyone can ask about any order and approve their own refund. That is fine for a demo where each visitor has separate data. A real shop would need sign-in and a separate person to approve.
-- **Citations are checked, but not every sentence.** The app confirms that a cited section is real and was found. It does not prove that the sentence matches the section.
-- **The model can still reason about a date in chat.** In one manual test, with no order number given, it said a fee would apply to an item "delivered 16 days ago". It gave no amount, and this cannot affect a refund, because refunds use only the rules in code. It still shouldn't have said it.
+- **Numbers and sources are checked, but not the meaning of every sentence.** A wrong claim without a number in it, or a number written as a word, can still get through.
 - **Demo data does not survive a restart** on the free server. The code for finishing interrupted refunds is there and tested, but a real shop would need a permanent database.
 - **Resetting the demo during a refund** causes a server error if it is done by a direct request. The page disables the button while a refund runs.
 - **Gemini is sometimes slow or unavailable.** A reply can then take close to 30 seconds, or arrive in basic mode.
-- **None of the stretch items are finished.** Every step is recorded, but there is no page to view it yet.
+- **Costs are estimates.** They use Google's paid prices from 31 December 2026, and calls that failed are not counted.
 
 ## AI assistance
 
