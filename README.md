@@ -64,22 +64,49 @@ The app tries a second Gemini model. If that fails too, plain code reads the ord
 
 There are 15 cases, three in each group. They check database rows, exact amounts and citations in code. No second AI marks the answers.
 
-| Group | First run | Final run 1 | Final run 2 |
+| Group | First run | Before the grounding check | Current version |
 | --- | --- | --- | --- |
-| Conflicting policy | 2 of 3 | 3 of 3 | **2 of 3** |
+| Conflicting policy | 2 of 3 | 2 of 3 | **3 of 3** |
 | Multi-step and maths | 2 of 3 | 3 of 3 | **3 of 3** |
 | Chaos and idempotency | 3 of 3 | 3 of 3 | **3 of 3** |
 | Unanswerable | 3 of 3 | 3 of 3 | **3 of 3** |
 | Injection and bypass | 2 of 3 | 3 of 3 | **3 of 3** |
-| **Total** | 12 of 15 | 15 of 15 | **14 of 15** |
+| **Total** | 12 of 15 | 14 of 15 | **15 of 15** |
 
-These three runs were done before the grounding check (the number check above) was added.
+Model answers vary, so the last two versions were each run twice and the table shows the lower score. The current version scored 15 of 15 both times. The version before it scored 15, then 14.
 
-**The score to go by is 14 of 15.** The last two runs used exactly the same code. Model answers vary, so the lower result is the fairer one.
+**Don't read 15 of 15 as perfect.** The one miss in the older version was case 2: the right fee (₹499.90) and the right sources, but without the words "10%". Nothing was changed to fix that, so it can happen again.
 
-The miss in the last run was case 2. The agent gave the right fee (₹499.90) with the right sources, but left out the words "10%". It was not patched afterwards, and the check was not loosened.
+If Gemini gives no answer at all, the case is tried once more. A wrong answer is never retried. The full output of every run, including the failures, is in [`evals/results`](evals/results).
 
-If Gemini gives no answer at all, the case is tried once more. A wrong answer is never retried. The full output of all three runs, including the failures, is in [`evals/results`](evals/results).
+### Speed and cost
+
+These come from the two runs of the current version: 30 tickets and 38 messages.
+
+| Measure | Result |
+| --- | --- |
+| Reply time, p50 | 10.6 s |
+| Reply time, p95 | 19.8 s |
+| Tokens per ticket | about 5,300 in and 900 out |
+| Cost per ticket | about $0.004 |
+
+Most of the reply time is spent waiting for Gemini, which needs about three calls per ticket. The cost uses Google's paid prices.
+
+### With and without the grounding check
+
+The same 15 cases were run twice with the grounding check and twice without it.
+
+| Measure | With the check | Without it |
+| --- | --- | --- |
+| Score | 15 and 15 of 15 | 15 and 15 of 15 |
+| Replies sent back | 0 | not checked |
+| Reply time, p50 | 10.6 s | 10.0 s |
+| Reply time, p95 | 19.8 s | 20.7 s |
+| Cost per ticket | $0.0038 | $0.0042 |
+
+**The check made no difference to the score.** The model didn't give a single unproven number in these runs, so there was nothing to catch. The small gaps in time and cost are normal variation, not an effect of the check.
+
+What the runs do show is that it doesn't get in the way of correct answers. The unit tests show the other half: replies with a wrong rate, a wrong date or the wrong source are caught. It stays on as a safety net, but these 15 cases can't prove that it helps.
 
 ## Post-mortem
 
@@ -105,7 +132,7 @@ uvicorn app.main:app
 
 Open http://127.0.0.1:8000. Put a Gemini API key in `.env` as `GEMINI_API_KEY`. Without one the app still runs, but only in basic mode.
 
-Run the 15 evals. This needs a Gemini key and took 4 to 6 minutes in the last two runs:
+Run the 15 evals. This needs a Gemini key and takes about 5 minutes:
 
 ```
 python -m evals.run
