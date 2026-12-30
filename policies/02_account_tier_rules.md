@@ -18,3 +18,4 @@ Plus accounts get a first reply from support within 1 business day.
 
 Enterprise accounts pay no restocking fee on any return inside the return window.
 The return window itself is the same as for other tiers.
+This is an exception to Refund Policy §2.1.

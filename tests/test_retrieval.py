@@ -50,6 +50,13 @@ class RetrievalTests(unittest.TestCase):
         self.assertIn("[Refund Policy Addendum §1.1]", citations)
         self.assertIn("[Refund Policy Addendum §1.2]", citations)
 
+    def test_an_exception_brings_its_general_rule(self):
+        citations = find_citations_for("Does an Enterprise customer pay the fee?")
+        self.assertIn("[Account Tier Rules §3.1]", citations)
+        self.assertIn("[Refund Policy §2.1]", citations)
+        citations = find_citations_for("How long is the return window in the EU?")
+        self.assertIn("[Refund Policy §1.1]", citations)
+
     def test_replaced_rule_is_marked(self):
         old_rule = find_section("Refund Policy", "2.2")
         other_rule = find_section("Refund Policy", "2.1")

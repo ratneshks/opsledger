@@ -120,12 +120,23 @@ def search_policies(query):
         if set(query_words) & set(section_words):
             hits.append(SearchHit(section=section, score=round(float(score), 2)))
     hits.sort(key=lambda hit: hit.score, reverse=True)
-    return add_replacement_pairs(hits[:TOP_SECTION_COUNT], hits)
+    top_hits = add_mentioned_sections(hits[:TOP_SECTION_COUNT], hits)
+    return add_replacement_pairs(top_hits, hits)
+
+
+def add_mentioned_sections(top_hits, all_hits):
+    """If a found section names another one, such as Refund Policy §2.1, include that too."""
+    # An exception makes little sense without the general rule it belongs to.
+    needed_citations = set()
+    for hit in top_hits:
+        for section in SECTIONS:
+            if f"{section.document} §{section.number}" in hit.section.text:
+                needed_citations.add(make_citation(section))
+    return add_sections(top_hits, all_hits, needed_citations)
 
 
 def add_replacement_pairs(top_hits, all_hits):
     """If a replaced rule or its addendum is found, include the rule and the whole addendum."""
-    scores = {make_citation(hit.section): hit.score for hit in all_hits}
     needed_citations = set()
     for hit in top_hits:
         for section in SECTIONS:
@@ -134,7 +145,12 @@ def add_replacement_pairs(top_hits, all_hits):
             found_addendum = hit.section.document == section.document
             if section.replaces != "nothing" and (found_old_rule or found_addendum):
                 needed_citations.update([old_citation, make_citation(section)])
+    return add_sections(top_hits, all_hits, needed_citations)
 
+
+def add_sections(top_hits, all_hits, needed_citations):
+    """Add the needed sections to the found ones, without adding any twice."""
+    scores = {make_citation(hit.section): hit.score for hit in all_hits}
     result = list(top_hits)
     already_added = {make_citation(hit.section) for hit in top_hits}
     for section in SECTIONS:

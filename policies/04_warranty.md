@@ -15,6 +15,7 @@ Until then it is recorded as claimed. A claimed defect gets no fee waiver.
 ## 3.1 Verified defect inside the return window
 
 If a defect is verified and the return window is still open, no restocking fee is charged.
+This is an exception to Refund Policy §2.1.
 
 ## 3.2 Verified defect after the return window
 
